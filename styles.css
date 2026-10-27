@@ -704,3 +704,4 @@ a.btn.tailor { color: var(--accent); }
 }
 .label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .label-row .link-btn { font-size: 13px; font-weight: 560; }
+.top-actions { display: flex; gap: 8px; flex-wrap: wrap; }

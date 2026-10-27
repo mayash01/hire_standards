@@ -11,6 +11,7 @@ import json
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -20,6 +21,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 SOURCES_FILE = Path(__file__).resolve().parent / "job-sources.json"
+# Companies the board tries to find by itself (see discover); the ones posting Israel roles join the board.
+CANDIDATES_FILE = Path(__file__).resolve().parent / "company-candidates.json"
+RECHECK_DAYS = 30  # a candidate that wasn't found is looked for again after this long
 USER_AGENT = "Mozilla/5.0 (personal job-application tracker)"
 MAX_AGE_DAYS = 30  # older postings aren't kept on the board
 
@@ -223,11 +227,145 @@ def fetch_smartrecruiters(src):
 
 
 FETCHERS = {"greenhouse": fetch_greenhouse, "lever": fetch_lever, "ashby": fetch_ashby, "smartrecruiters": fetch_smartrecruiters}
+ATS_NAMES = {"greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby", "smartrecruiters": "SmartRecruiters"}
+
+
+# ---------- LinkedIn ----------
+# LinkedIn's public job search (what anyone sees signed out). Kept small and slow on purpose: a few searches per
+# refresh with pauses, and if LinkedIn says "too many requests" it stops and the board keeps its earlier LinkedIn
+# jobs. Descriptions are read only when someone opens a job.
+
+LINKEDIN = {"company": "LinkedIn", "ats": "linkedin", "slug": "search"}
+LINKEDIN_SEARCHES = ["software engineer", "data analyst", "data scientist", "product manager", "business analyst",
+                     "sales", "customer success", "devops", "QA engineer", "marketing", "operations", "algorithm"]
+LINKEDIN_PAGES = 3  # 10 jobs a page
+LINKEDIN_PAUSE = 1.5  # seconds between requests
+
+
+def fetch_linkedin(src):
+    out, seen = [], set()
+    for words in LINKEDIN_SEARCHES:
+        for page in range(LINKEDIN_PAGES):
+            url = ("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
+                   + urllib.parse.urlencode({"keywords": words, "location": "Israel", "f_TPR": f"r{MAX_AGE_DAYS * 86400}",
+                                             "start": page * 10}))
+            time.sleep(LINKEDIN_PAUSE)
+            try:
+                cards = fetch_html(url).split("<li")[1:]
+            except urllib.error.HTTPError as e:
+                raise ValueError(f"LinkedIn isn't answering right now ({e.code}); its jobs from the last refresh stay")
+            for card in cards:
+                jid = re.search(r"urn:li:jobPosting:(\d+)", card)
+                where = _by_class(card, "job-search-card__location", "span")
+                if not jid or jid.group(1) in seen or not ISRAEL.search(where):
+                    continue
+                seen.add(jid.group(1))
+                date = re.search(r'datetime="(\d{4}-\d{2}-\d{2})"', card)
+                item = job(src, jid.group(1), _by_class(card, "base-search-card__title", "h3"), where,
+                           f"https://www.linkedin.com/jobs/view/{jid.group(1)}/", "", iso_ms(date.group(1)) if date else None)
+                item.update(company=_by_class(card, "base-search-card__subtitle", "h4"), origin="LinkedIn",
+                            _details=None)  # read when opened, not now
+                out.append(item)
+            if len(cards) < 10:
+                break  # last page of this search
+    return out
+
+
+def same_job_key(j):
+    company = re.sub(r"\b(ltd|inc|llc|technologies|israel)\b|\.(com|io|ai)\b|[^a-z0-9]", "", j["company"].lower())
+    return company, re.sub(r"[^a-z0-9]", "", j["title"].lower())
+
+
+# ---------- finding more companies ----------
+
+def slug_variants(name):
+    """Guesses for a company's id on the job sites: "Check Point" -> checkpoint, check-point."""
+    base = re.sub(r"\.(com|io|ai|co)\b", "", name.lower().replace("&", "and"))
+    words = re.findall(r"[a-z0-9]+", base)
+    return list(dict.fromkeys(v for v in ("".join(words), "-".join(words)) if v))
+
+
+def probe(name):
+    """(ats, slug, number of Israel roles) for the job site where this company posts the most Israel roles, or None."""
+    best = None
+    for ats, fetch in FETCHERS.items():
+        for slug in slug_variants(name):
+            try:
+                found = fetch({"company": name, "ats": ats, "slug": slug})
+            except Exception:
+                continue  # no such company on this site
+            if found and (best is None or len(found) > best[2]):
+                best = (ats, slug, len(found))
+    return best
+
+
+def add_company(conn, ats, slug, company, origin):
+    """Puts a company on the board (if it isn't already). origin: discovered, link or manual."""
+    if any(s["ats"] == ats and s["slug"].lower() == slug.lower() for s in json.loads(SOURCES_FILE.read_text())):
+        return False
+    return bool(conn.execute(
+        "INSERT INTO companies (ats, slug, company, origin, added_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        (ats, slug, company[:200], origin, int(time.time() * 1000))).rowcount)
+
+
+# Links to a company's whole job list on a job site, including the "embed" scripts companies put on their own
+# careers pages. The embed pattern comes first, or "embed" would be taken for the company's id.
+BOARD_LINKS = [
+    (re.compile(r"greenhouse\.io/embed/job_board(?:/js)?\?for=([\w-]+)"), "greenhouse"),
+    (re.compile(r"(?:boards|job-boards)(?:\.eu)?\.greenhouse\.io/([\w-]+)"), "greenhouse"),
+    (re.compile(r"jobs\.lever\.co/([\w-]+)"), "lever"),
+    (re.compile(r"jobs\.ashbyhq\.com/([\w.%-]+)"), "ashby"),
+    (re.compile(r"(?:jobs|careers)\.smartrecruiters\.com/([\w-]+)"), "smartrecruiters"),
+]
+NOT_SLUGS = {"embed", "jobs", "v1", "api", "js", "static"}
+
+
+def find_board(text):
+    for pattern, ats in BOARD_LINKS:
+        for m in pattern.finditer(text):
+            slug = urllib.parse.unquote(m.group(1))
+            if slug.lower() not in NOT_SLUGS:
+                return ats, slug
+    return None
+
+
+def board_name(ats, slug):
+    if ats == "greenhouse":
+        try:
+            return get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}").get("name") or ""
+        except Exception:
+            pass
+    return re.sub(r"[-_]+", " ", slug).title()
+
+
+def add_company_from_link(conn, url):
+    """For "Add company": a link to the company's careers page or its page on a job site."""
+    found = find_board(url)
+    if not found:
+        try:
+            found = find_board(fetch_html(url))
+        except Exception as e:
+            raise ValueError(f"Couldn't open that page ({e}). Try the link to the company's jobs page.")
+    if not found:
+        raise ValueError("Couldn't find the company's job list on that page. The board can read companies that use "
+                         "Greenhouse, Lever, Ashby or SmartRecruiters. Try the link to one of their job posts.")
+    ats, slug = found
+    try:
+        israel = len(FETCHERS[ats]({"company": slug, "ats": ats, "slug": slug}))
+    except Exception:
+        raise ValueError(f"{ATS_NAMES[ats]} has no job list called “{slug}”. Check that the link opens the company's "
+                         "jobs, or paste the link to one of its job posts.")
+    company = board_name(ats, slug)
+    added = add_company(conn, ats, slug, company, "manual")
+    return {"company": company, "site": ATS_NAMES[ats], "israelJobs": israel, "added": added}
 
 
 def fetch_details(job_id):
     """Description (and title/company when the feed has them) for a feed job id made by job()."""
     ats, slug, jid = job_id.split("_", 2)
+    if ats == "linkedin":
+        j = read_linkedin_job(jid)
+        return details(job_desc=j["description"], title=j["title"], company=j["company"])
     if ats == "greenhouse":
         j = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{jid}")
         return details(job_desc=html_to_text(html.unescape(j.get("content", ""))), title=j.get("title", ""), company=j.get("company_name", ""))
@@ -259,8 +397,47 @@ class JobBoard:
         self.lock = threading.Lock()
         self.status = {"running": False, "phase": "", "done": 0, "total": 0, "errors": []}
 
-    def load_sources(self):
-        return json.loads(SOURCES_FILE.read_text())
+    def load_sources(self, conn=None):
+        """The companies in job-sources.json, plus the ones found or added since (the companies table)."""
+        sources = json.loads(SOURCES_FILE.read_text())
+        own = conn or self.connect()
+        try:
+            sources += [dict(r) for r in own.execute("SELECT company, ats, slug FROM companies ORDER BY added_at")]
+        finally:
+            if not conn:
+                own.close()
+        return sources
+
+    def discover(self, started):
+        """Looks for the candidate companies that are new or weren't found for a while."""
+        conn = self.connect()
+        checked = {r["name"]: r["checked_at"] for r in conn.execute("SELECT name, checked_at FROM company_checks")}
+        conn.close()
+        due = [n for n in json.loads(CANDIDATES_FILE.read_text())
+               if n not in checked or started - checked[n] > RECHECK_DAYS * 86400000]
+        if not due:
+            return
+        self.set_status(phase="discovering", done=0, total=len(due))
+        found = {}
+
+        def check(name):
+            try:
+                found[name] = probe(name)
+            finally:
+                self.tick()
+
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(check, due))
+        conn = self.connect()
+        with conn:
+            for name in due:
+                hit = found.get(name)
+                conn.execute("""INSERT INTO company_checks (name, checked_at, found) VALUES (?, ?, ?)
+                                ON CONFLICT (name) DO UPDATE SET checked_at = excluded.checked_at, found = excluded.found""",
+                             (name, started, f"{hit[0]}:{hit[1]}" if hit else ""))
+                if hit:
+                    add_company(conn, hit[0], hit[1], name, "discovered")
+        conn.close()
 
     def set_status(self, **kw):
         with self.lock:
@@ -274,18 +451,17 @@ class JobBoard:
         with self.lock:
             if self.status["running"]:
                 return
-            self.status = {"running": True, "phase": "companies", "done": 0, "total": len(self.load_sources()), "errors": []}
+            self.status = {"running": True, "phase": "starting", "done": 0, "total": 0, "errors": []}
         threading.Thread(target=self._refresh, daemon=True).start()
 
     def _refresh(self):
         started = int(time.time() * 1000)
         cutoff = started - MAX_AGE_DAYS * 86400000
-        sources = self.load_sources()
         results = {}
 
         def read_feed(src):
             try:
-                results[f"{src['ats']}_{src['slug']}"] = FETCHERS[src["ats"]](src)
+                results[f"{src['ats']}_{src['slug']}"] = (fetch_linkedin if src is LINKEDIN else FETCHERS[src["ats"]])(src)
             except Exception as e:
                 with self.lock:
                     self.status["errors"].append(f"{src['company']}: {e}")
@@ -293,8 +469,19 @@ class JobBoard:
                 self.tick()
 
         try:
+            try:
+                self.discover(started)
+            except Exception as e:
+                with self.lock:
+                    self.status["errors"].append(f"Looking for more companies failed: {e}")
+            sources = self.load_sources()
+            self.set_status(phase="companies", done=0, total=len(sources))
             with ThreadPoolExecutor(6) as pool:
-                list(pool.map(read_feed, sources))
+                list(pool.map(read_feed, [LINKEDIN] + sources))  # LinkedIn first: it's the slowest
+            # A role a company posts on its own job site and on LinkedIn shows once, from the company's site.
+            if "linkedin_search" in results:
+                on_sites = {same_job_key(j) for source, found in results.items() if source != "linkedin_search" for j in found}
+                results["linkedin_search"] = [j for j in results["linkedin_search"] if same_job_key(j) not in on_sites]
 
             # Keep recent jobs in our fields, and read the description of any we haven't seen before.
             for source, jobs in results.items():
@@ -331,7 +518,7 @@ class JobBoard:
                         )
                     # Roles that closed (or got too old) since the last refresh of a feed we just read.
                     conn.execute("DELETE FROM jobs WHERE source = ? AND last_seen < ?", (source, started))
-                current = [f"{s['ats']}_{s['slug']}" for s in sources] + ["saved"]
+                current = [f"{s['ats']}_{s['slug']}" for s in sources] + ["saved", "linkedin_search"]
                 conn.execute(f"DELETE FROM jobs WHERE source NOT IN ({','.join('?' * len(current))})", current)
                 conn.execute("DELETE FROM hearts WHERE job_id NOT IN (SELECT id FROM jobs)")  # jobs that closed
                 conn.execute("INSERT INTO meta (key, value) VALUES ('jobs_first_refresh', ?) ON CONFLICT DO NOTHING", (str(started),))
@@ -359,7 +546,7 @@ class JobBoard:
         return {
             "jobs": jobs,
             "refreshedAt": int(meta["jobs_refreshed"]) if "jobs_refreshed" in meta else None,
-            "companies": len(self.load_sources()),
+            "companies": len(self.load_sources(conn)),
             "status": self.current_status(),
         }
 
@@ -520,9 +707,12 @@ def lookup_link(conn, uid, url):
         for pattern, ats in ATS_LINKS:
             m = pattern.search(url)
             if m:
+                slug = urllib.parse.unquote(m.group(1))
                 try:
-                    det = fetch_details(f"{ats}_{urllib.parse.unquote(m.group(1))}_{m.group(2)}")
+                    det = fetch_details(f"{ats}_{slug}_{m.group(2)}")
                     out.update({k: v for k, v in det.items() if v and not out.get(k)})
+                    # Someone's interested in this company, so its other roles join the board too.
+                    add_company(conn, ats, slug, out["company"] or board_name(ats, slug), "link")
                 except Exception:
                     pass
                 break

@@ -10,7 +10,7 @@ const Jobs = (() => {
   const PAGE = 50;
 
   const els = {
-    sub: $('#jobsSub'), refresh: $('#jobsRefresh'), search: $('#jobsSearch'), posted: $('#jobsPosted'), years: $('#jobsYears'),
+    sub: $('#jobsSub'), refresh: $('#jobsRefresh'), addCompany: $('#jobsAddCompany'), search: $('#jobsSearch'), posted: $('#jobsPosted'), years: $('#jobsYears'),
     source: $('#jobsSource'), hearts: $('#jobsHearts'), heartsCount: $('#jobsHeartsCount'), fields: $('#jobsFields'), list: $('#jobsList'),
     addLinkForm: $('#addLinkForm'), addLinkInput: $('#addLinkInput'), liJobs: $('#liJobs'), liPosts: $('#liPosts'), indeed: $('#indeedJobs'),
     capture: $('#captureDialog'), captureForm: $('#captureForm'), captureHint: $('#captureHint'),
@@ -38,6 +38,23 @@ const Jobs = (() => {
       toast(`Couldn't load the job board: ${err.message}`, 'error');
     }
     render();
+  }
+
+  // A company that isn't on the board yet: a link to its careers page or to one of its job posts.
+  async function addCompany() {
+    const url = prompt("Paste a link to the company's careers page or one of its job posts:")?.trim();
+    if (!url) return;
+    els.addCompany.disabled = true;
+    try {
+      const r = await API.addCompany(url);
+      const roles = r.israelJobs ? `${r.israelJobs} open role${r.israelJobs > 1 ? 's' : ''} in Israel` : 'no open roles in Israel right now';
+      toast(r.added ? `Added ${r.company} (${r.site}): ${roles}` : `${r.company} is already on the board`);
+      if (r.added && r.israelJobs) await refreshNow();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      els.addCompany.disabled = false;
+    }
   }
 
   async function refreshNow() {
@@ -105,11 +122,15 @@ const Jobs = (() => {
     els.refresh.classList.toggle('busy', busy);
     els.refresh.querySelector('span').textContent = !busy
       ? 'Refresh'
-      : s.phase === 'descriptions' ? `Reading descriptions ${s.done}/${s.total}…` : `Checking ${s.done} of ${s.total}…`;
+      : s.phase === 'descriptions' ? `Reading descriptions ${s.done}/${s.total}…`
+      : s.phase === 'discovering' ? `Finding companies ${s.done}/${s.total}…`
+      : s.phase === 'companies' ? `Checking ${s.done} of ${s.total}…` : 'Starting…';
     if (busy && !board.jobs.length) {
-      els.sub.textContent = `Getting open roles from ${s.total} companies' career sites…`;
+      els.sub.textContent = s.phase === 'discovering'
+        ? `Looking for more companies with open roles in Israel (${s.done} of ${s.total} checked)…`
+        : `Getting open roles from ${s.total || board.companies} companies' career sites…`;
     } else if (board.refreshedAt) {
-      els.sub.textContent = `Roles in Israel from the last 30 days, from ${board.companies} companies' career sites and jobs you've added · updated ${agoTime(board.refreshedAt)}`;
+      els.sub.textContent = `Roles in Israel from the last 30 days, from ${board.companies} companies' career sites, LinkedIn and jobs you've added · updated ${agoTime(board.refreshedAt)}`;
     }
   }
 
@@ -179,7 +200,7 @@ const Jobs = (() => {
       .join('<i>·</i>');
     const years = j.years != null ? `${j.years}+ yrs experience` : 'Experience not stated';
     const link = safeUrl(j.url)
-      ? j.saved
+      ? j.saved || j.origin === 'LinkedIn'
         ? `<a class="btn sm" href="${esc(j.url)}" target="_blank" rel="noopener">Open on ${/linkedin\.com/.test(j.url) ? 'LinkedIn' : 'site'} ↗</a>`
         : `<a class="btn sm primary" href="${esc(j.url)}" target="_blank" rel="noopener">Apply on company site ↗</a>`
       : '';
@@ -190,7 +211,7 @@ const Jobs = (() => {
           <div class="job-title">
             <strong dir="auto">${esc(j.title)}</strong>
             ${j.isNew ? '<span class="new-badge">New</span>' : ''}
-            ${j.saved ? `<span class="origin-badge">${esc(j.origin || 'Added')}</span>` : ''}
+            ${j.saved || j.origin ? `<span class="origin-badge">${esc(j.origin || 'Added')}</span>` : ''}
             <button class="heart ${j.heartedAt ? 'on' : ''}" data-heart="${esc(j.id)}" aria-pressed="${!!j.heartedAt}"
                     aria-label="${j.heartedAt ? 'Remove from saved for later' : 'Save for later'}" title="${j.heartedAt ? 'Saved for later' : 'Save for later'}">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16.5s-6.5-3.9-6.5-8.3A3.6 3.6 0 0 1 10 6a3.6 3.6 0 0 1 6.5 2.2c0 4.4-6.5 8.3-6.5 8.3Z"/></svg>
@@ -236,8 +257,8 @@ const Jobs = (() => {
       companyDesc: details.companyDesc,
       jobDesc: details.jobDesc,
       cvChoice: tailoredFor(j) ? `resume:${tailoredFor(j).id}` : '',
-      method: j.saved ? '' : 'Company website',
-      source: j.saved ? (j.origin?.startsWith('LinkedIn') ? 'LinkedIn' : j.origin) : 'Job board (company site)',
+      method: j.saved || j.origin ? '' : 'Company website',
+      source: j.saved || j.origin ? (j.origin?.startsWith('LinkedIn') ? 'LinkedIn' : j.origin) : 'Job board (company site)',
     });
   }
 
@@ -361,6 +382,7 @@ const Jobs = (() => {
 
   function wire() {
     els.refresh.addEventListener('click', refreshNow);
+    els.addCompany.addEventListener('click', addCompany);
     els.search.addEventListener('input', () => {
       board.query = els.search.value;
       board.limit = PAGE;

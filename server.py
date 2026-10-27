@@ -95,6 +95,9 @@ def init_sqlite():
               id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL DEFAULT '',
               password TEXT NOT NULL, created_at INTEGER);
             CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS companies (
+              ats TEXT NOT NULL, slug TEXT NOT NULL, company TEXT NOT NULL, origin TEXT, added_at INTEGER, PRIMARY KEY (ats, slug));
+            CREATE TABLE IF NOT EXISTS company_checks (name TEXT PRIMARY KEY, checked_at INTEGER, found TEXT);
             CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS activity (
               id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, at INTEGER NOT NULL, action TEXT NOT NULL);
@@ -623,6 +626,16 @@ class Handler(SimpleHTTPRequestHandler):
                 JOB_BOARD.start_refresh()
                 log_activity(conn, uid, "Refreshed the job board")
                 self.send_json(JOB_BOARD.current_status())
+            case ("POST", ["jobs", "companies"]):
+                url = (self.read_json().get("url") or "").strip()
+                if not re.match(r"https?://", url):
+                    raise ApiError(400, "That doesn't look like a web link")
+                try:
+                    out = jobs.add_company_from_link(conn, url)
+                except ValueError as e:
+                    raise ApiError(400, str(e))
+                log_activity(conn, uid, "Added a company to the job board")
+                self.send_json(out)
             case ("POST", ["jobs", "saved"]):
                 body = self.read_json()
                 if not (body.get("title") or "").strip():

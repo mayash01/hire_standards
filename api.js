@@ -41,6 +41,7 @@ const API = (() => {
     jobs: () => req('GET', 'jobs'),
     jobsStatus: () => req('GET', 'jobs/status'),
     refreshJobs: () => req('POST', 'jobs/refresh'),
+    addCompany: (url) => req('POST', 'jobs/companies', { url }),
     jobDetails: (id) => req('GET', `jobs/${id}/details`),
     saveJob: (job) => req('POST', 'jobs/saved', job),
     deleteJob: (id) => req('DELETE', `jobs/${id}`),

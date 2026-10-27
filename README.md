@@ -72,7 +72,15 @@ Use the **XeLaTeX** or **LuaLaTeX** engine for templates that need system fonts 
 
 ## Job board
 
-Roles in Israel in R&D, Data, Product, Business, Sales and Engineering, **posted in the last 30 days**, pulled from the public job feeds behind companies' career sites (Greenhouse, Lever, Ashby, SmartRecruiters). It refreshes automatically when the list is more than 6 hours old, or whenever you click **Refresh**.
+Roles in Israel in R&D, Data, Product, Business, Sales and Engineering, **posted in the last 30 days**, pulled from the public job feeds behind companies' career sites (Greenhouse, Lever, Ashby, SmartRecruiters) and from LinkedIn's public job search. It refreshes automatically when the list is more than 6 hours old, or whenever you click **Refresh**.
+
+Where the companies come from:
+- `job-sources.json`: the starting list.
+- **Found automatically.** `company-candidates.json` lists a few hundred more Israeli tech companies. On a refresh, the board checks whether each one posts Israel roles on one of those job sites, and adds the ones that do. A company that isn't found is checked again after 30 days. The first refresh with new candidates takes about 3 minutes. Many big Israeli companies use their own careers sites or Comeet, which can't be found this way; LinkedIn covers those.
+- **Learned from links.** When anyone adds a job from a Greenhouse, Lever, Ashby or SmartRecruiters link, that company joins the board.
+- **Add company.** Paste a company's careers page or one of its job posts. The app finds its job list and adds the company.
+
+**LinkedIn** jobs come from 12 searches of LinkedIn's public job search, signed out, with pauses between requests. Their descriptions are read only when you open one, so their years of experience are unknown until then. A role that's also on the company's own job site shows once, from the company. If LinkedIn refuses (too many requests, which happens more from servers), the board keeps the LinkedIn jobs from the last refresh. This uses LinkedIn's site in a way its terms don't allow, so it may stop working at any time.
 
 Job descriptions keep only the role and its requirements. The "about us", benefits, values and legal parts are left out.
 
@@ -102,7 +110,7 @@ Version 1 (before the job board) is kept as a backup in `~/Desktop/habit-tracker
 - `app.js`: applications, routing, shared helpers
 - `resumes.js`: resume list and LaTeX editor
 - `jobs.js`, `jobs.py`: the job board (page and fetching)
-- `job-sources.json`: the companies the job board reads from
+- `job-sources.json`: the companies the job board starts with; `company-candidates.json`: companies it tries to find
 - `icon.png`: the home-screen icon
 - `api.js`: talks to the server; also moves data from the earlier browser-only version
 - `db.js`: reads that earlier browser data (used only for that one-time move)
