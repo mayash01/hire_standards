@@ -99,6 +99,7 @@
             <span class="admin-user-when">
               <span>Joined ${date(u.createdAt)}</span>
               <span>Active ${ago(u.lastSeen)}</span>
+              <span class="link-btn" role="button" tabindex="0" data-reset="${u.id}">Reset password</span>
             </span>
           </button>`).join('') || '<p class="hint">No accounts yet.</p>';
 
@@ -133,7 +134,18 @@
         }
       }
 
+      async function resetPassword(id) {
+        const u = data.users.find((x) => x.id === id);
+        if (!confirm(`Give ${u.name} a new password? Their current one stops working and they're signed out everywhere.`)) return;
+        const res = await fetch(`/api/admin/users/${id}/password`, { method: 'POST', headers: { 'X-Tracker': '1' } });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) return alert(out.error || "Couldn't reset the password.");
+        prompt(`New password for ${u.name} (${u.email}). Copy it and send it to them:`, out.password);
+        load();
+      }
+
       $('#users').addEventListener('click', (e) => {
+        if (e.target.dataset.reset) return resetPassword(e.target.dataset.reset);
         const row = e.target.closest('.admin-user');
         if (!row) return;
         only = only === row.dataset.id ? null : row.dataset.id;

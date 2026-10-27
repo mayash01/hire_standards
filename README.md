@@ -19,6 +19,17 @@ The first account is the admin and sees an **Admin** button at the top of the ap
 
 Only the kind of action is recorded, never what people wrote or uploaded. Other accounts can't open the admin page.
 
+## Online (Railway)
+
+The `Dockerfile` builds the online version, with LaTeX included. Online, there's no Mac or Wi-Fi lock: accounts are the only way in. People need the **invite code** to sign up. Cookies are https-only, and resumes can't read files outside their own folder. lualatex is switched off online (use pdflatex or xelatex). If someone forgets their password, the admin page has **Reset password**.
+
+Railway settings:
+- **Volume** mounted at `/data`. Without it, all data is wiped on every deploy.
+- **Variable** `INVITE_CODE`: the code friends need to sign up.
+- **Networking → Generate Domain** for the web address.
+
+Sign up first, right after the first deploy: the first account becomes the admin. Every push to `main` on GitHub redeploys automatically. The online app has its own data, separate from the `data/` folder on the Mac.
+
 ## On your phone
 
 Click **Phone** at the top of the app (on the Mac) and scan the QR code with your phone. Your phone has to be on the **same Wi-Fi** as the Mac, and the Mac has to be awake with the app running. To keep it like an app, add it to your home screen (Safari: Share → Add to Home Screen).

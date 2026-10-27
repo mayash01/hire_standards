@@ -10,6 +10,9 @@ Open to this computer, and to your phone on the same Wi-Fi with the private phon
 (see the Phone button in the app); any other device is turned away. Each person signs in with their own account
 and only ever sees their own applications, CVs, resumes and saved jobs (the job board itself is shared). Uses nothing but the Python standard library,
 plus your TeX installation (pdflatex / xelatex / lualatex) for compiling resumes.
+
+Online (HOSTED=1, see Dockerfile): there's no Mac or Wi-Fi to check, so accounts are the only lock. Data lives in
+DATA_DIR, and if INVITE_CODE is set, signing up needs it.
 """
 import hashlib
 import hmac
@@ -33,7 +36,9 @@ import ats
 import jobs
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
+HOSTED = os.environ.get("HOSTED") == "1"
+INVITE_CODE = os.environ.get("INVITE_CODE", "").strip()
+DATA = Path(os.environ.get("DATA_DIR") or ROOT / "data")
 CV_DIR = DATA / "cvs"
 PDF_DIR = DATA / "resume-pdfs"
 DB_PATH = DATA / "tracker.db"
@@ -279,13 +284,21 @@ def parse_errors(log):
 
 def compile_tex(source, engine):
     """Returns (pdf_bytes or None, errors, log)."""
+    # lualatex's font loader can't work with paranoid file access (below), so online, where strangers' resumes
+    # are compiled next to everyone's data, it's switched off.
+    if HOSTED and engine == "lualatex":
+        return None, [{"line": None, "message": "lualatex isn't available online. Switch the engine to pdflatex or xelatex."}], ""
     exe = find_engine(engine)
     if not exe:
         return None, [{"line": None, "message": f"{engine} isn't installed on this computer."}], ""
     with tempfile.TemporaryDirectory(prefix="cv-tracker-") as tmp:
         tmp = Path(tmp)
         (tmp / "resume.tex").write_text(source, encoding="utf-8")
-        env = {**os.environ, "PATH": str(Path(exe).parent) + os.pathsep + os.environ.get("PATH", "")}
+        # Only what TeX needs (no server settings), and "paranoid" file access: a resume can't read or write
+        # files outside its own temporary folder, e.g. someone else's data.
+        env = {"PATH": str(Path(exe).parent) + os.pathsep + os.environ.get("PATH", ""), "HOME": str(tmp),
+               "TEXMFOUTPUT": str(tmp), "openin_any": "a" if engine == "lualatex" else "p", "openout_any": "p",
+               "LANG": "C.UTF-8"}
         cmd = [exe, "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape", "resume.tex"]
         try:
             proc = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=90)
@@ -321,6 +334,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        if HOSTED:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
         super().end_headers()
 
     def do_GET(self):
@@ -341,6 +356,8 @@ class Handler(SimpleHTTPRequestHandler):
     # From this Mac: only requests addressed to localhost. From another device (your phone): only with
     # the phone key, given once in the link and then kept as a cookie.
     def allowed(self, url):
+        if HOSTED:
+            return True
         host = self.headers.get("Host", "")
         if self.is_local() and host in (f"localhost:{PORT}", f"127.0.0.1:{PORT}"):
             return True
@@ -398,6 +415,8 @@ class Handler(SimpleHTTPRequestHandler):
             with conn:  # commits on success, rolls back on error
                 if method == "POST" and parts in (["register"], ["login"]):
                     return self.register(conn) if parts == ["register"] else self.login(conn)
+                if method == "GET" and parts == ["signup-info"]:
+                    return self.send_json({"inviteRequired": bool(INVITE_CODE)})
                 self.user = self.current_user(conn)
                 if not self.user:
                     raise ApiError(401, "Please sign in")
@@ -424,13 +443,16 @@ class Handler(SimpleHTTPRequestHandler):
         ).fetchone()
 
     def session_cookie(self, token, max_age):
-        return f"{SESSION_COOKIE}={token}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax"
+        secure = "; Secure" if HOSTED else ""  # online it's always https
+        return f"{SESSION_COOKIE}={token}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax{secure}"
 
     def register(self, conn):
         body = self.read_json()
         name = (body.get("name") or "").strip()[:100]
         email = (body.get("email") or "").strip().lower()[:200]
         password = body.get("password") or ""
+        if INVITE_CODE and not hmac.compare_digest((body.get("inviteCode") or "").strip().encode(), INVITE_CODE.encode()):
+            raise ApiError(403, "That invite code isn't right. Ask whoever invited you for it.")
         if not name:
             raise ApiError(400, "Enter your name")
         if not EMAIL_RE.fullmatch(email):
@@ -475,6 +497,16 @@ class Handler(SimpleHTTPRequestHandler):
         log_activity(conn, self.uid, "Signed out")
         self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie("", 0)})
 
+    def reset_password(self, conn, user_id):
+        """For someone who forgot their password: a new one for the admin to pass on. Signs them out everywhere."""
+        if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+            raise ApiError(404, "User not found")
+        password = "-".join(secrets.token_hex(2) for _ in range(3))
+        conn.execute("UPDATE users SET password = ? WHERE id = ?", (hash_password(password), user_id))
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        log_activity(conn, user_id, "Password was reset by the admin")
+        self.send_json({"password": password})
+
     def check_owner(self, conn, table, row_id):
         """An id that's taken by someone else's row looks like it doesn't exist, so it can't be overwritten."""
         row = conn.execute(f"SELECT user_id FROM {table} WHERE id = ?", (row_id,)).fetchone()
@@ -492,8 +524,12 @@ class Handler(SimpleHTTPRequestHandler):
                 if not self.user["is_admin"]:
                     raise ApiError(404, "Not found")
                 self.send_json(admin_overview(conn))
+            case ("POST", ["admin", "users", user_id, "password"]):
+                if not self.user["is_admin"]:
+                    raise ApiError(404, "Not found")
+                self.reset_password(conn, user_id)
             case ("GET", ["phone"]):
-                if not self.is_local():
+                if HOSTED or not self.is_local():
                     raise ApiError(403, "The phone link is only shown on the Mac")
                 ip = lan_ip()
                 self.send_json({"url": f"http://{ip}:{PORT}/?key={phone_key()}" if ip else None})

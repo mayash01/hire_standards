@@ -18,6 +18,10 @@
       <h1 id="authTitle">Welcome back</h1>
       <p class="sub" id="authSub">Sign in to see your applications and resumes.</p>
       <form id="authForm" class="auth-form" novalidate>
+        <label class="field" id="inviteField" hidden>
+          <span>Invite code</span>
+          <input name="inviteCode" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
         <label class="field" id="nameField" hidden>
           <span>Your name</span>
           <input name="name" autocomplete="name" maxlength="100">
@@ -43,6 +47,7 @@
       const $ = (s) => document.querySelector(s);
       const form = $('#authForm');
       let registering = location.hash === '#register';
+      let inviteRequired = false;
 
       function show() {
         $('#authTitle').textContent = registering ? 'Create your account' : 'Welcome back';
@@ -50,12 +55,13 @@
           ? 'Keep track of every job you apply to, in one place.'
           : 'Sign in to see your applications and resumes.';
         $('#nameField').hidden = !registering;
+        $('#inviteField').hidden = !(registering && inviteRequired);
         form.password.autocomplete = registering ? 'new-password' : 'current-password';
         $('#authSubmit').textContent = registering ? 'Create account' : 'Sign in';
         $('#switchText').textContent = registering ? 'Already have an account?' : 'New here?';
         $('#switchBtn').textContent = registering ? 'Sign in' : 'Create an account';
         $('#authError').hidden = true;
-        (registering ? form.name : form.email).focus();
+        (registering ? (inviteRequired ? form.inviteCode : form.name) : form.email).focus();
       }
 
       $('#switchBtn').addEventListener('click', () => {
@@ -68,7 +74,7 @@
         e.preventDefault();
         const btn = $('#authSubmit');
         const body = { email: form.email.value, password: form.password.value };
-        if (registering) body.name = form.name.value;
+        if (registering) Object.assign(body, { name: form.name.value, inviteCode: form.inviteCode.value });
         btn.disabled = true;
         try {
           const res = await fetch(registering ? '/api/register' : '/api/login', {
@@ -89,6 +95,10 @@
       });
 
       show();
+      fetch('/api/signup-info').then((r) => r.json()).then((info) => {
+        inviteRequired = info.inviteRequired;
+        if (registering) show();
+      }).catch(() => {});
     })();
   </script>
 </body>
