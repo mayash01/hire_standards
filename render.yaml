@@ -1,16 +1,14 @@
-# Render setup (New → Blueprint reads this). Starter is the cheapest plan that keeps a disk;
-# on the free plan all data would be wiped on every restart.
+# Render setup (New → Blueprint reads this). The free web service has no lasting disk, so all data lives
+# in the Postgres database at DATABASE_URL (e.g. a free Neon database) and survives restarts and sleep.
 services:
   - type: web
     name: hire-standards
     runtime: docker
-    plan: starter
+    plan: free
     region: frankfurt
     healthCheckPath: /api/signup-info
-    disk:
-      name: data
-      mountPath: /data
-      sizeGB: 1
     envVars:
-      - key: INVITE_CODE
+      - key: DATABASE_URL
         sync: false  # Render asks for it when the Blueprint is created
+      - key: INVITE_CODE
+        sync: false

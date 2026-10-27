@@ -334,8 +334,9 @@ class JobBoard:
                 current = [f"{s['ats']}_{s['slug']}" for s in sources] + ["saved"]
                 conn.execute(f"DELETE FROM jobs WHERE source NOT IN ({','.join('?' * len(current))})", current)
                 conn.execute("DELETE FROM hearts WHERE job_id NOT IN (SELECT id FROM jobs)")  # jobs that closed
-                conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('jobs_first_refresh', ?)", (str(started),))
-                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('jobs_refreshed', ?)", (str(int(time.time() * 1000)),))
+                conn.execute("INSERT INTO meta (key, value) VALUES ('jobs_first_refresh', ?) ON CONFLICT DO NOTHING", (str(started),))
+                conn.execute("INSERT INTO meta (key, value) VALUES ('jobs_refreshed', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                             (str(int(time.time() * 1000)),))
             conn.close()
         except Exception as e:
             with self.lock:
