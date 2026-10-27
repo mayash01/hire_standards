@@ -39,7 +39,7 @@ PDF_DIR = DATA / "resume-pdfs"
 DB_PATH = DATA / "tracker.db"
 PORT = int(os.environ.get("PORT", 8000))
 
-STATIC = {"index.html", "login.html", "styles.css", "api.js", "db.js", "app.js", "resumes.js", "jobs.js", "icon.png"}
+STATIC = {"index.html", "login.html", "admin.html", "styles.css", "api.js", "db.js", "app.js", "resumes.js", "jobs.js", "icon.png"}
 ENGINES = {"pdflatex", "xelatex", "lualatex"}
 TEX_DIRS = ["/Library/TeX/texbin", "/usr/local/texlive/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
 MAX_UPLOAD = 25 * 1024 * 1024
@@ -49,6 +49,7 @@ SESSION_COOKIE = "hs_session"
 SESSION_DAYS = 30
 MIN_PASSWORD = 8
 LOGIN_TRIES, LOGIN_WINDOW = 5, 15 * 60  # failed logins allowed per email, per window (seconds)
+REPEAT_WINDOW = 10 * 60 * 1000  # the same action again within this time (ms) isn't logged again (e.g. autosaves)
 
 
 # ---------- storage ----------
@@ -81,6 +82,9 @@ def init_db():
               id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL DEFAULT '',
               password TEXT NOT NULL, created_at INTEGER);
             CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS activity (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, at INTEGER NOT NULL, action TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS activity_user ON activity (user_id, id);
             """
         )
         # The secret in the phone link. Other devices need it (as a cookie) to open the app.
@@ -102,6 +106,12 @@ def init_db():
             conn.execute("CREATE TABLE hearts (user_id TEXT, job_id TEXT NOT NULL, added_at INTEGER, PRIMARY KEY (user_id, job_id))")
             conn.execute("INSERT INTO hearts (job_id, added_at) SELECT job_id, added_at FROM hearts_old")
             conn.execute("DROP TABLE hearts_old")
+        # The admin (whoever made the first account) sees everyone's accounts and activity in /admin.
+        for column in ("is_admin INTEGER NOT NULL DEFAULT 0", "last_seen INTEGER"):
+            if column.split()[0] not in {r["name"] for r in conn.execute("PRAGMA table_info(users)")}:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {column}")
+        if not conn.execute("SELECT 1 FROM users WHERE is_admin = 1").fetchone():
+            conn.execute("UPDATE users SET is_admin = 1 WHERE id = (SELECT id FROM users ORDER BY created_at LIMIT 1)")
 
 
 def phone_key():
@@ -146,7 +156,32 @@ def claim_unowned(conn, user_id):
 
 
 def user_json(row):
-    return {"id": row["id"], "name": row["name"], "email": row["email"]}
+    return {"id": row["id"], "name": row["name"], "email": row["email"], "isAdmin": bool(row["is_admin"])}
+
+
+def log_activity(conn, user_id, action):
+    """What someone did, for the admin page. Only the kind of action, never what they wrote or uploaded."""
+    last = conn.execute("SELECT action, at FROM activity WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,)).fetchone()
+    if last and last["action"] == action and now_ms() - last["at"] < REPEAT_WINDOW:
+        return
+    conn.execute("INSERT INTO activity (user_id, at, action) VALUES (?, ?, ?)", (user_id, now_ms(), action))
+
+
+def admin_overview(conn):
+    counts = {}
+    for key, sql in (("apps", "SELECT user_id, COUNT(*) FROM apps GROUP BY user_id"),
+                     ("resumes", "SELECT user_id, COUNT(*) FROM resumes GROUP BY user_id"),
+                     ("cvs", "SELECT user_id, COUNT(*) FROM cvs GROUP BY user_id"),
+                     ("savedJobs", "SELECT user_id, COUNT(*) FROM jobs WHERE source = 'saved' GROUP BY user_id"),
+                     ("hearts", "SELECT user_id, COUNT(*) FROM hearts GROUP BY user_id")):
+        for uid, n in conn.execute(sql):
+            counts.setdefault(uid, {})[key] = n
+    users = [{**user_json(r), "createdAt": r["created_at"], "lastSeen": r["last_seen"],
+              "counts": {k: counts.get(r["id"], {}).get(k, 0) for k in ("apps", "resumes", "cvs", "savedJobs", "hearts")}}
+             for r in conn.execute("SELECT * FROM users ORDER BY created_at DESC")]
+    activity = [dict(r) for r in conn.execute(
+        "SELECT activity.id, user_id AS userId, at, action FROM activity ORDER BY id DESC LIMIT 300")]
+    return {"users": users, "activity": activity}
 
 
 def lan_ip():
@@ -341,12 +376,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self.wfile.write(body)
         if not url.path.startswith("/api/"):
             # The app page needs an account; the sign-in page is for when you're signed out.
-            if url.path in ("/", "/login"):
+            if url.path in ("/", "/login", "/admin"):
                 with connect() as conn:
-                    signed_in = self.current_user(conn) is not None
-                if signed_in == (url.path == "/login"):
-                    return self.redirect("/login" if url.path == "/" else "/")
-            name = {"/": "index.html", "/login": "login.html"}.get(url.path, url.path.lstrip("/"))
+                    user = self.current_user(conn)
+                if (user is not None) == (url.path == "/login"):
+                    return self.redirect("/login" if url.path != "/login" else "/")
+                if url.path == "/admin" and not user["is_admin"]:
+                    return self.redirect("/")
+            name = {"/": "index.html", "/login": "login.html", "/admin": "admin.html"}.get(url.path, url.path.lstrip("/"))
             if method != "GET" or name not in STATIC:
                 return self.send_json({"error": "Not found"}, 404)
             self.path = "/" + name
@@ -365,6 +402,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if not self.user:
                     raise ApiError(401, "Please sign in")
                 self.uid = self.user["id"]
+                if now_ms() - (self.user["last_seen"] or 0) > 60_000:
+                    conn.execute("UPDATE users SET last_seen = ? WHERE id = ?", (now_ms(), self.uid))
                 self.route(conn, method, parts, parse_qs(url.query))
         except ApiError as e:
             self.send_json({"error": str(e)}, e.status)
@@ -406,6 +445,8 @@ class Handler(SimpleHTTPRequestHandler):
                      (uid, email, name, hash_password(password), now_ms()))
         if first:
             claim_unowned(conn, uid)
+            conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (uid,))
+        log_activity(conn, uid, "Signed up")
         token = new_session(conn, uid)
         self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie(token, SESSION_DAYS * 86400)})
 
@@ -419,14 +460,19 @@ class Handler(SimpleHTTPRequestHandler):
         row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if not check_password(body.get("password") or "", row["password"] if row else DUMMY_HASH) or not row:
             FAILED_LOGINS[email] = recent + [now]
+            if row:  # kept even though the request fails, so the admin can spot someone guessing passwords
+                with connect() as log_conn:
+                    log_activity(log_conn, row["id"], "Wrong password")
             raise ApiError(401, "Wrong email or password")
         FAILED_LOGINS.pop(email, None)
+        log_activity(conn, row["id"], "Signed in")
         token = new_session(conn, row["id"])
         self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie(token, SESSION_DAYS * 86400)})
 
     def logout(self, conn):
         cookie = re.search(rf"(?:^|;\s*){SESSION_COOKIE}=([\w-]+)", self.headers.get("Cookie", ""))
         conn.execute("DELETE FROM sessions WHERE token = ?", (token_hash(cookie.group(1)),))
+        log_activity(conn, self.uid, "Signed out")
         self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie("", 0)})
 
     def check_owner(self, conn, table, row_id):
@@ -442,6 +488,10 @@ class Handler(SimpleHTTPRequestHandler):
                 self.get_state(conn)
             case ("POST", ["logout"]):
                 self.logout(conn)
+            case ("GET", ["admin"]):
+                if not self.user["is_admin"]:
+                    raise ApiError(404, "Not found")
+                self.send_json(admin_overview(conn))
             case ("GET", ["phone"]):
                 if not self.is_local():
                     raise ApiError(403, "The phone link is only shown on the Mac")
@@ -449,6 +499,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json({"url": f"http://{ip}:{PORT}/?key={phone_key()}" if ip else None})
             case ("PUT", ["jobs", job_id, "heart"]):
                 conn.execute("INSERT OR IGNORE INTO hearts (user_id, job_id, added_at) VALUES (?, ?, ?)", (uid, job_id, now_ms()))
+                log_activity(conn, uid, "Hearted a job")
                 self.send_json({"ok": True})
             case ("DELETE", ["jobs", job_id, "heart"]):
                 conn.execute("DELETE FROM hearts WHERE job_id = ? AND user_id = ?", (job_id, uid))
@@ -468,6 +519,7 @@ class Handler(SimpleHTTPRequestHandler):
             case ("DELETE", ["resumes", rid]):
                 if conn.execute("DELETE FROM resumes WHERE id = ? AND user_id = ?", (rid, uid)).rowcount:
                     (PDF_DIR / f"{rid}.pdf").unlink(missing_ok=True)
+                    log_activity(conn, uid, "Deleted a resume")
                 self.send_json({"ok": True})
             case ("POST", ["resumes", rid, "compile"]):
                 self.compile_resume(conn, rid)
@@ -482,12 +534,14 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json(JOB_BOARD.current_status())
             case ("POST", ["jobs", "refresh"]):
                 JOB_BOARD.start_refresh()
+                log_activity(conn, uid, "Refreshed the job board")
                 self.send_json(JOB_BOARD.current_status())
             case ("POST", ["jobs", "saved"]):
                 body = self.read_json()
                 if not (body.get("title") or "").strip():
                     raise ApiError(400, "A job title is needed")
                 self.send_json(JOB_BOARD.save_job(conn, uid, body))
+                log_activity(conn, uid, "Saved a job")
             case ("DELETE", ["jobs", job_id]):
                 if not conn.execute("DELETE FROM jobs WHERE id = ? AND source = 'saved' AND user_id = ?", (job_id, uid)).rowcount:
                     raise ApiError(404, "Only jobs you saved yourself can be removed")
@@ -536,6 +590,7 @@ class Handler(SimpleHTTPRequestHandler):
             "INSERT INTO apps (id, data, user_id) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
             (app_id, json.dumps(app), self.uid),
         )
+        log_activity(conn, self.uid, "Updated an application" if prev else "Added an application")
         if prev and prev["cv"] != app.get("cvId"):
             delete_cv_if_unused(conn, self.uid, prev["cv"])
         if app.get("link"):  # a resume tailored from the job board now belongs to this application
@@ -550,6 +605,7 @@ class Handler(SimpleHTTPRequestHandler):
             conn.execute("DELETE FROM apps WHERE id = ?", (app_id,))
             conn.execute("UPDATE resumes SET app_id = NULL WHERE app_id = ? AND user_id = ?", (app_id, self.uid))
             delete_cv_if_unused(conn, self.uid, prev["cv"])
+            log_activity(conn, self.uid, "Deleted an application")
         self.send_json({"ok": True})
 
     def post_cv(self, conn):
@@ -557,6 +613,7 @@ class Handler(SimpleHTTPRequestHandler):
         data = self.read_body()
         if not data:
             raise ApiError(400, "Empty file")
+        log_activity(conn, self.uid, "Uploaded a CV")
         self.send_json(save_cv(conn, self.uid, name, self.headers.get("Content-Type", "application/octet-stream"), data))
 
     def get_cv(self, conn, cv_id, download):
@@ -582,6 +639,7 @@ class Handler(SimpleHTTPRequestHandler):
         body = self.read_json()
         requirements, job_title = body.get("requirements") or "", body.get("jobTitle") or ""
         conn.execute("UPDATE resumes SET requirements = ?, job_title = ? WHERE id = ?", (requirements, job_title, rid))
+        log_activity(conn, self.uid, "Ran an ATS check")
         pdf = PDF_DIR / f"{rid}.pdf"
         self.send_json(ats.analyze(row["source"], row["engine"], requirements, job_title, pdf.read_bytes() if pdf.exists() else None))
 
@@ -600,6 +658,7 @@ class Handler(SimpleHTTPRequestHandler):
             (rid, (body.get("name") or cur["name"]).strip()[:200], body.get("appId", cur["app_id"]), engine,
              body.get("source", cur["source"]), now_ms(), cur["compiled_at"], self.uid),
         )
+        log_activity(conn, self.uid, "Edited a resume" if row else "Created a resume")
         for key, column in (("requirements", "requirements"), ("jobTitle", "job_title"), ("jobUrl", "job_url"), ("jobCompany", "job_company")):
             if key in body:
                 conn.execute(f"UPDATE resumes SET {column} = ? WHERE id = ?", ((body[key] or "")[:20000], rid))
@@ -611,6 +670,7 @@ class Handler(SimpleHTTPRequestHandler):
         if pdf:
             (PDF_DIR / f"{rid}.pdf").write_bytes(pdf)
             conn.execute("UPDATE resumes SET compiled_at = ? WHERE id = ?", (now_ms(), rid))
+        log_activity(conn, self.uid, "Compiled a resume")
         self.send_json({"ok": bool(pdf), "errors": errors, "log": log[-30000:], "resume": resume_meta(self.resume_row(conn, rid))})
 
     def attach_resume(self, conn, rid):
@@ -623,6 +683,7 @@ class Handler(SimpleHTTPRequestHandler):
             raise ApiError(404, "Application not found")
         if not pdf.exists():
             raise ApiError(400, "Compile the resume first")
+        log_activity(conn, self.uid, "Attached a resume to an application")
         cv = save_cv(conn, self.uid, safe_filename(row["name"]) + ".pdf", "application/pdf", pdf.read_bytes())
         app = json.loads(app_row["data"])
         prev = app.get("cvId")

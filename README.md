@@ -13,6 +13,12 @@ The first time you open the app, click **Create an account**. Everyone who uses 
 
 The **first account created** takes over any data that was saved before accounts existed. Passwords are stored scrambled (scrypt), never as plain text. After 5 wrong passwords, that email is locked out for 15 minutes. You stay signed in for 30 days on each device; **Sign out** is at the top right.
 
+## Admin
+
+The first account is the admin and sees an **Admin** button at the top of the app (or go to <http://localhost:8000/admin>). It lists every account (when they joined, when they were last active, and how many applications, resumes, CVs, saved jobs and hearts they have) and a feed of what everyone has done, such as signing up, adding an application or compiling a resume. Click a person to see only their activity. Wrong-password attempts show in red.
+
+Only the kind of action is recorded, never what people wrote or uploaded. Other accounts can't open the admin page.
+
 ## On your phone
 
 Click **Phone** at the top of the app (on the Mac) and scan the QR code with your phone. Your phone has to be on the **same Wi-Fi** as the Mac, and the Mac has to be awake with the app running. To keep it like an app, add it to your home screen (Safari: Share → Add to Home Screen).

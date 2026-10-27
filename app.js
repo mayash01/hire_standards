@@ -12,7 +12,7 @@ const App = (() => {
     list: $('#list'), stats: $('#stats'), filters: $('#filters'), search: $('#search'),
     formDialog: $('#formDialog'), form: $('#appForm'), formTitle: $('#formTitle'), statusRadios: $('#statusRadios'),
     cvFile: $('#cvFile'), drop: $('#drop'), cvPicked: $('#cvPicked'), cvExisting: $('#cvExisting'), cvExistingField: $('#cvExistingField'),
-    accountBtn: $('#accountBtn'), accountAvatar: $('#accountAvatar'),
+    accountBtn: $('#accountBtn'), adminBtn: $('#adminBtn'), accountAvatar: $('#accountAvatar'),
     phoneBtn: $('#phoneBtn'), phoneDialog: $('#phoneDialog'), phoneQr: $('#phoneQr'), phoneLink: $('#phoneLink'), phoneCopy: $('#phoneCopy'),
     detailDialog: $('#detailDialog'), detail: $('#detail'), toast: $('#toast'),
   };
@@ -579,6 +579,7 @@ const App = (() => {
     els.accountAvatar.style.setProperty('--hue', hue(user.email));
     els.accountBtn.title = `Signed in as ${user.name} (${user.email})`;
     els.accountBtn.hidden = false;
+    els.adminBtn.hidden = !user.isAdmin;
   }
 
   async function boot() {
