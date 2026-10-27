@@ -1,0 +1,9 @@
+# Personal data (CVs, resumes, database) - kept out of version control
+data/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store

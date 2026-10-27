@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fbf4f8">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Hire Standards">
+  <link rel="apple-touch-icon" href="icon.png">
+  <link rel="icon" href="icon.png">
+  <title>Hire Standards</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app" id="mainView">
+    <nav class="nav">
+      <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Hire Standards</span>
+      <div class="tabs" role="tablist">
+        <a class="tab" href="#/" data-tab="apps">Applications</a>
+        <a class="tab" href="#/resumes" data-tab="resumes">Resumes</a>
+        <a class="tab" href="#/jobs" data-tab="jobs">Job board</a>
+      </div>
+      <button class="btn sm ghost phone-btn" id="phoneBtn" hidden title="Open Hire Standards on your phone">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="2.5" width="8" height="15" rx="2"/><path d="M9 15h2"/></svg>
+        Phone
+      </button>
+    </nav>
+
+    <!-- Applications -->
+    <section id="appsView">
+      <header class="top">
+        <div>
+          <h1>Applications</h1>
+          <p class="sub">Every CV you've sent, and where it went.</p>
+        </div>
+        <button class="btn primary" id="newBtn" title="New application (N)">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>
+          New application
+        </button>
+      </header>
+
+      <section class="stats" id="stats" aria-label="Summary"></section>
+
+      <section class="toolbar">
+        <label class="search">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.5 13.5 3 3"/></svg>
+          <input id="search" type="search" placeholder="Search company, role, source…" autocomplete="off">
+        </label>
+        <div class="filters" id="filters" role="tablist"></div>
+      </section>
+
+      <main id="list" class="list"></main>
+    </section>
+
+    <!-- Job board -->
+    <section id="jobsView" hidden>
+      <header class="top">
+        <div>
+          <h1>Job board</h1>
+          <p class="sub" id="jobsSub">Open roles in Israel, straight from companies' career sites.</p>
+        </div>
+        <button class="btn" id="jobsRefresh">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 8A6 6 0 0 0 4.7 6.2M4.5 12a6 6 0 0 0 10.8 1.8M4.5 3v3.5H8M15.5 17v-3.5H12"/></svg>
+          <span>Refresh</span>
+        </button>
+      </header>
+
+      <section class="toolbar jobs-toolbar">
+        <label class="search">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.5 13.5 3 3"/></svg>
+          <input id="jobsSearch" type="search" placeholder="Search title, company, team…" autocomplete="off">
+        </label>
+        <select class="select" id="jobsPosted" aria-label="Posted">
+          <option value="30">Past 30 days</option>
+          <option value="7">Past week</option>
+          <option value="3">Past 3 days</option>
+        </select>
+        <select class="select" id="jobsYears" aria-label="Experience required">
+          <option value="5">Up to 5 yrs experience</option>
+          <option value="3">Up to 3 yrs</option>
+          <option value="2">Up to 2 yrs</option>
+          <option value="99">Any experience</option>
+        </select>
+        <select class="select" id="jobsSource" aria-label="Source">
+          <option value="all">All sources</option>
+          <option value="feeds">Company career sites</option>
+          <option value="saved">Added from a link</option>
+        </select>
+        <button type="button" class="btn heart-filter" id="jobsHearts" aria-pressed="false" title="Show only the jobs you've hearted">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16.5s-6.5-3.9-6.5-8.3A3.6 3.6 0 0 1 10 6a3.6 3.6 0 0 1 6.5 2.2c0 4.4-6.5 8.3-6.5 8.3Z"/></svg>
+          <span>Saved for later</span><b id="jobsHeartsCount">0</b>
+        </button>
+      </section>
+      <div class="filters field-filters" id="jobsFields" role="tablist" aria-label="Field"></div>
+
+      <section class="li-panel">
+        <form class="add-link" id="addLinkForm">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 11.5a3.5 3.5 0 0 0 5 0l2.5-2.5a3.5 3.5 0 0 0-5-5l-1 1M11.5 8.5a3.5 3.5 0 0 0-5 0L4 11a3.5 3.5 0 0 0 5 5l1-1"/></svg>
+          <input type="url" id="addLinkInput" required autocomplete="off"
+                 placeholder="Paste a job link from LinkedIn, a company site, anywhere…">
+          <button class="btn primary sm" type="submit">Add job</button>
+        </form>
+        <div class="li-actions">
+          <span class="li-label">Find jobs to add:</span>
+          <a class="btn sm" id="liJobs" target="_blank" rel="noopener">LinkedIn jobs ↗</a>
+          <a class="btn sm" id="liPosts" target="_blank" rel="noopener">LinkedIn hiring posts ↗</a>
+          <a class="btn sm ghost" id="indeedJobs" target="_blank" rel="noopener">Indeed ↗</a>
+        </div>
+      </section>
+      <main id="jobsList" class="list"></main>
+    </section>
+
+    <!-- Resumes -->
+    <section id="resumesView" hidden>
+      <header class="top">
+        <div>
+          <h1>Resumes</h1>
+          <p class="sub">LaTeX resumes: one main version, and copies tailored to each job.</p>
+        </div>
+        <button class="btn primary" id="newResumeBtn">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>
+          New resume
+        </button>
+      </header>
+      <main id="resumeList" class="list"></main>
+    </section>
+  </div>
+
+  <!-- LaTeX editor (full screen) -->
+  <div class="editor" id="editorView" hidden>
+    <header class="ed-bar">
+      <a class="icon-btn" href="#/resumes" aria-label="Back to resumes" title="Back to resumes">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12 4.5 6.5 10l5.5 5.5"/></svg>
+      </a>
+      <input class="ed-name" id="edName" aria-label="Resume name" dir="auto" autocomplete="off">
+      <span class="ed-save" id="edSave"></span>
+      <span class="ed-spacer"></span>
+      <label class="ed-select" title="Which application this resume is tailored for">
+        <span>For</span>
+        <select id="edApp"></select>
+      </label>
+      <label class="ed-select" title="LaTeX engine. Use XeLaTeX or LuaLaTeX for system fonts or Hebrew.">
+        <span>Engine</span>
+        <select id="edEngine">
+          <option value="pdflatex">pdfLaTeX</option>
+          <option value="xelatex">XeLaTeX</option>
+          <option value="lualatex">LuaLaTeX</option>
+        </select>
+      </label>
+      <button class="btn sm ghost" id="edReqBtn" aria-pressed="false">ATS check</button>
+      <button class="btn sm" id="edAttach" hidden></button>
+      <button class="btn sm primary" id="edCompile" title="Compile (⌘S / Ctrl+S)">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.5v11l9-5.5z"/></svg>
+        <span>Compile</span>
+      </button>
+    </header>
+    <div class="ed-body">
+      <aside class="ed-req" id="edReq" hidden>
+        <div id="edReqApp"></div>
+        <section class="ats">
+          <h4>ATS check</h4>
+          <p class="muted">Will this resume pass an ATS's first filter for this job? Paste the job's requirements and check.</p>
+          <label class="field"><span>Job title</span>
+            <input id="atsTitle" dir="auto" autocomplete="off" placeholder="e.g. Data Analyst"></label>
+          <label class="field"><span>Job requirements</span>
+            <textarea id="atsReq" rows="7" dir="auto" placeholder="Paste the requirements, or the whole job description…"></textarea></label>
+          <button class="btn sm primary" id="atsRun">Check my resume</button>
+          <div id="atsResult" aria-live="polite"></div>
+        </section>
+      </aside>
+      <section class="ed-code" id="edCode" aria-label="LaTeX source"></section>
+      <section class="ed-preview">
+        <div class="ed-errors" id="edErrors" hidden></div>
+        <div class="ed-pdf-wrap">
+          <iframe id="edPdf" title="PDF preview" hidden></iframe>
+          <div class="ed-placeholder" id="edPlaceholder">Compile to see your PDF here.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Add / edit application -->
+  <dialog id="formDialog" class="modal">
+    <form id="appForm">
+      <header class="modal-head">
+        <h2 id="formTitle">New application</h2>
+        <button type="button" class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+        </button>
+      </header>
+
+      <div class="modal-body">
+        <fieldset class="group">
+          <legend>The job</legend>
+          <div class="row two">
+            <label class="field"><span>Company name</span>
+              <input name="company" required dir="auto" autocomplete="off" placeholder="e.g. Acme Labs"></label>
+            <label class="field"><span>Job title</span>
+              <input name="title" required dir="auto" autocomplete="off" placeholder="e.g. Product Designer"></label>
+          </div>
+          <label class="field"><span>About the company</span>
+            <textarea name="companyDesc" rows="2" dir="auto" placeholder="What they do, size, anything that stood out…"></textarea></label>
+          <label class="field"><span>The role &amp; requirements</span>
+            <textarea name="jobDesc" rows="4" dir="auto" placeholder="What the job is, must-haves, nice-to-haves…"></textarea></label>
+        </fieldset>
+
+        <fieldset class="group">
+          <legend>Submission</legend>
+          <div class="row three">
+            <label class="field"><span>Date submitted</span>
+              <input name="date" type="date" required></label>
+            <label class="field"><span>How I applied</span>
+              <input name="method" list="methods" dir="auto" placeholder="Company website"></label>
+            <label class="field"><span>Where I saw it</span>
+              <input name="source" list="sources" dir="auto" placeholder="LinkedIn"></label>
+          </div>
+          <label class="field"><span>Job posting link</span>
+            <input name="link" type="url" placeholder="Paste the link, and the company description fills in" autocomplete="off">
+            <small class="field-hint" id="linkHint"></small></label>
+          <div class="field">
+            <span>Status</span>
+            <div class="segmented" id="statusRadios"></div>
+          </div>
+        </fieldset>
+
+        <fieldset class="group">
+          <legend>CV sent</legend>
+          <label class="drop" id="drop">
+            <input type="file" id="cvFile" accept=".pdf,.doc,.docx,.odt,.rtf,.txt,.pages">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0-4 4m4-4 4 4M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>
+            <span>Drop your CV here or <u>browse</u></span>
+            <small>PDF, Word, or text</small>
+          </label>
+          <div class="cv-picked" id="cvPicked" hidden></div>
+          <label class="field" id="cvExistingField"><span>…or choose one of your resumes, or a CV you've sent before</span>
+            <select name="cvExisting" id="cvExisting"></select></label>
+        </fieldset>
+      </div>
+
+      <footer class="modal-foot">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn primary">Save application</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- New / tailored resume -->
+  <dialog id="resumeDialog" class="modal narrow">
+    <form id="resumeForm">
+      <header class="modal-head">
+        <h2 id="resumeFormTitle">New resume</h2>
+        <button type="button" class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="group">
+          <label class="field"><span>Name</span>
+            <input name="name" required dir="auto" autocomplete="off"></label>
+          <label class="field"><span>Start from</span>
+            <select name="base" id="resumeBase"></select></label>
+          <label class="field"><span>Tailored for</span>
+            <select name="appId" id="resumeApp"></select></label>
+          <p class="hint" id="resumeHint">Starting from an existing resume makes a copy, so the original stays as it is. Coming from Overleaf? Start from the template, then paste your LaTeX over it.</p>
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn primary">Create &amp; open editor</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Add a job from a link (LinkedIn job or post, company site, anything) -->
+  <dialog id="captureDialog" class="modal">
+    <form id="captureForm">
+      <header class="modal-head">
+        <h2 id="captureTitle">Add a job from a link</h2>
+        <button type="button" class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="group">
+          <label class="field"><span>Link</span>
+            <input name="url" type="url" required autocomplete="off">
+            <small class="field-hint" id="captureHint"></small></label>
+          <div class="row two">
+            <label class="field"><span>Job title</span>
+              <input name="title" required dir="auto" autocomplete="off"></label>
+            <label class="field"><span>Company</span>
+              <input name="company" dir="auto" autocomplete="off"></label>
+          </div>
+          <div class="row two">
+            <label class="field"><span>Location</span>
+              <input name="location" dir="auto" autocomplete="off" placeholder="e.g. Tel Aviv"></label>
+            <label class="field"><span>From</span>
+              <select name="origin">
+                <option>LinkedIn job</option>
+                <option>LinkedIn post</option>
+                <option>Company site</option>
+                <option>Other site</option>
+              </select></label>
+          </div>
+          <label class="field"><span>Description &amp; requirements</span>
+            <textarea name="description" rows="7" dir="auto" placeholder="Filled in from the link. If the page couldn't be read, paste the job text here."></textarea></label>
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn" value="save">Save to job board</button>
+        <button type="submit" class="btn primary" value="apply">Save &amp; add to my applications</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Application detail drawer -->
+  <dialog id="phoneDialog" class="modal narrow">
+    <header class="modal-head">
+      <h2>Open on your phone</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+      </button>
+    </header>
+    <div class="modal-body phone-body">
+      <div class="qr" id="phoneQr" aria-label="QR code for the phone link"></div>
+      <ol class="phone-steps">
+        <li>Connect your phone to the <b>same Wi-Fi</b> as this Mac.</li>
+        <li>Scan the code with your phone's camera and open the link.</li>
+        <li>To keep it like an app: in Safari tap <b>Share → Add to Home Screen</b> (in Chrome: <b>⋮ → Add to Home screen</b>).</li>
+      </ol>
+      <div class="phone-link"><input id="phoneLink" readonly aria-label="Phone link"><button type="button" class="btn sm" id="phoneCopy">Copy</button></div>
+      <p class="hint">The link has a private key, so only devices you open it on can see your data. Your phone works while this Mac is awake and the app is running.</p>
+    </div>
+  </dialog>
+
+  <dialog id="detailDialog" class="drawer"><div id="detail"></div></dialog>
+
+  <datalist id="methods"></datalist>
+  <datalist id="sources"></datalist>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/stex/stex.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
+  <script src="db.js"></script>
+  <script src="api.js"></script>
+  <script src="app.js"></script>
+  <script src="resumes.js"></script>
+  <script src="jobs.js"></script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+# Hire Standards
+
+A personal app for keeping track of every job you've applied to: the company, the role and its requirements, how you applied, where you found it, the date, and which CV you sent. It also has a LaTeX resume editor (like Overleaf) for tailoring your resume to each job.
+
+## Run it
+
+Double-click **`start.command`** (or run `python3 server.py`), then open <http://localhost:8000>.
+Keep the Terminal window open while you use the app.
+
+## On your phone
+
+Click **Phone** at the top of the app (on the Mac) and scan the QR code with your phone. Your phone has to be on the **same Wi-Fi** as the Mac, and the Mac has to be awake with the app running. To keep it like an app, add it to your home screen (Safari: Share → Add to Home Screen).
+
+The link contains a private key. Any other device on the network is turned away. If macOS asks whether Python may accept incoming connections, click **Allow**. If the Mac's network address changes (e.g. a different Wi-Fi), open **Phone** again and rescan.
+
+Requirements: Python 3.10+ and a TeX installation (MacTeX) for compiling resumes. Nothing else to install.
+
+## Where your data lives
+
+Everything is in the **`data/`** folder next to this file:
+
+- `data/tracker.db`: your applications and the LaTeX source of your resumes
+- `data/cvs/`: the CV files you've sent
+- `data/resume-pdfs/`: the latest compiled PDF of each resume
+
+Any browser on this Mac, and your phone, see the same data. Clearing browser data doesn't touch it. To back it up or move it to another computer, copy the `data/` folder.
+
+## Tailoring a resume
+
+1. In **Resumes**, create your main resume from the starter template, or paste in your LaTeX from Overleaf.
+2. Open an application and click **Tailor a resume for this job**. This makes a copy linked to that job.
+3. Edit on the left, with the job's requirements beside you. Press **⌘S** (or **Compile**) to update the PDF preview.
+4. Click **Use as CV for …** to save that PDF as the CV you sent. It's a snapshot, so later edits won't change what you sent.
+
+### ATS check
+
+In the editor, open **ATS check**. Paste the job's requirements (they fill in from the linked application) and click **Check my resume**. You get a score out of 100 for how likely the resume is to pass an ATS's first filter, the keywords you're missing, and a ranked list of fixes. After you've run it once, it re-checks automatically every time you compile.
+
+Suggestions also appear inside the resume, as cards under the lines they're about. Where there's a concrete change (adding missing skills to your Skills line, a job-title headline under your name, renaming a section, removing icons, the ATS text fix), the card shows the before and after with an **Apply** button. Applying recompiles and re-checks, and ⌘Z undoes it. Advice-only cards (add a number to this bullet, missing years) have **Got it** instead. **Show next** in the panel jumps between them.
+
+The score is an estimate. Every ATS works differently, but most first filters screen on the same things: required keywords (45 points), nice-to-haves (10), the job title (10), years of experience (10), a degree if asked (5) and a layout the ATS can read (20).
+
+Use the **XeLaTeX** or **LuaLaTeX** engine for templates that need system fonts or Hebrew.
+
+## Job board
+
+Roles in Israel in R&D, Data, Product, Business, Sales and Engineering, **posted in the last 30 days**, pulled from the public job feeds behind companies' career sites (Greenhouse, Lever, Ashby, SmartRecruiters). It refreshes automatically when the list is more than 6 hours old, or whenever you click **Refresh**.
+
+Job descriptions keep only the role and its requirements. The "about us", benefits, values and legal parts are left out.
+
+Each job's description is read to find the years of experience it asks for. By default the board shows jobs asking for **up to 5 years** (change it in the filter). Jobs that don't state years are shown, unless the title is clearly senior (Director, VP, Head of, Principal, Staff).
+
+- **Apply on company site** opens the job on the company's own careers page.
+- **Tailor my resume** makes a copy of your main resume for that job, with the job's requirements already in the ATS check, so you can tailor it before applying. The card then shows **Open tailored resume**. When you add the job to your applications, the tailored resume is linked to it and chosen as the CV.
+- **♡ (heart)** saves a job for later. **Saved for later** shows just those jobs, whatever their date or experience filter. A hearted job leaves the list once you add it to your applications.
+- **Add to my applications** opens a new application already filled in with the company, title, link and job description. Once a job is in your applications, it leaves the board.
+- **Add from link**: paste any job link (a LinkedIn job, a LinkedIn hiring post, a company careers page) into the box at the top of the board. The app reads the page and fills in the title, company, location, description and posting date, and the company description. You check the details, then save it to the board, or save it and add it to your applications in one step. If a page can't be read (LinkedIn sometimes asks to sign in, especially for posts), paste the job text into the description.
+- **LinkedIn jobs / LinkedIn hiring posts / Indeed** buttons open matching searches, so you can find jobs to add.
+
+## Job links fill in the company
+
+When you paste a job posting link into an application, the app looks it up and fills in the company description, plus the company name, title and requirements if those are still empty. It reads job-site feeds directly, the "About us" part of job descriptions, and the company's own homepage. LinkedIn job links work too.
+
+To add a company, put it in `job-sources.json` with its ATS and the slug from its careers URL. For example, `boards.greenhouse.io/riskified` becomes `{"company": "Riskified", "ats": "greenhouse", "slug": "riskified"}`.
+
+## Versions
+
+Version 1 (before the job board) is kept as a backup in `~/Desktop/habit-tracker-v1-backup`, with a copy of the data from that moment. It runs on port 8001 (double-click its `start.command`), so it can run alongside this version.
+
+## Files
+
+- `server.py`: local server; stores data and compiles LaTeX (Python standard library only)
+- `index.html`, `styles.css`: page structure and look (light and dark mode)
+- `app.js`: applications, routing, shared helpers
+- `resumes.js`: resume list and LaTeX editor
+- `jobs.js`, `jobs.py`: the job board (page and fetching)
+- `job-sources.json`: the companies the job board reads from
+- `icon.png`: the home-screen icon
+- `api.js`: talks to the server; also moves data from the earlier browser-only version
+- `db.js`: reads that earlier browser data (used only for that one-time move)

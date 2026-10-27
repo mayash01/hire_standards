@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Local server for Hire Standards.
+
+Serves the app on http://localhost:8000 and keeps everything in ./data:
+  data/tracker.db      applications, CV metadata, LaTeX resume sources
+  data/cvs/            the CV files you've sent
+  data/resume-pdfs/    the latest compiled PDF of each resume
+
+Open to this computer, and to your phone on the same Wi-Fi with the private phone link
+(see the Phone button in the app); any other device is turned away. Uses nothing but the Python standard library,
+plus your TeX installation (pdflatex / xelatex / lualatex) for compiling resumes.
+"""
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import socket
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import uuid
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+import ats
+import jobs
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+CV_DIR = DATA / "cvs"
+PDF_DIR = DATA / "resume-pdfs"
+DB_PATH = DATA / "tracker.db"
+PORT = int(os.environ.get("PORT", 8000))
+
+STATIC = {"index.html", "styles.css", "api.js", "db.js", "app.js", "resumes.js", "jobs.js", "icon.png"}
+ENGINES = {"pdflatex", "xelatex", "lualatex"}
+TEX_DIRS = ["/Library/TeX/texbin", "/usr/local/texlive/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+MAX_UPLOAD = 25 * 1024 * 1024
+ID_RE = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+
+# ---------- storage ----------
+
+def connect():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    CV_DIR.mkdir(parents=True, exist_ok=True)
+    PDF_DIR.mkdir(parents=True, exist_ok=True)
+    with connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS apps (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS cvs (
+              id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT, size INTEGER,
+              added_at INTEGER, file TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS resumes (
+              id TEXT PRIMARY KEY, name TEXT NOT NULL, app_id TEXT, engine TEXT NOT NULL DEFAULT 'pdflatex',
+              source TEXT NOT NULL DEFAULT '', updated_at INTEGER, compiled_at INTEGER);
+            CREATE TABLE IF NOT EXISTS jobs (
+              id TEXT PRIMARY KEY, source TEXT NOT NULL, data TEXT NOT NULL, first_seen INTEGER, last_seen INTEGER);
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS hearts (job_id TEXT PRIMARY KEY, added_at INTEGER);
+            """
+        )
+        # The secret in the phone link. Other devices need it (as a cookie) to open the app.
+        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('phone_key', ?)", (secrets.token_urlsafe(18),))
+        # Columns added after the first version; add them to existing data files.
+        for table, column in (("jobs", "details TEXT"), ("resumes", "requirements TEXT"), ("resumes", "job_title TEXT"),
+                              ("resumes", "job_url TEXT"), ("resumes", "job_company TEXT")):
+            existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if column.split()[0] not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+
+
+def phone_key():
+    with connect() as conn:
+        return conn.execute("SELECT value FROM meta WHERE key = 'phone_key'").fetchone()[0]
+
+
+def lan_ip():
+    """This Mac's address on the local network (nothing is sent; this just asks which interface would be used)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.168.0.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return None
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def cv_meta(row):
+    return {"id": row["id"], "name": row["name"], "type": row["type"], "size": row["size"], "addedAt": row["added_at"]}
+
+
+def resume_meta(row):
+    return {
+        "id": row["id"], "name": row["name"], "appId": row["app_id"], "engine": row["engine"],
+        "updatedAt": row["updated_at"], "compiledAt": row["compiled_at"],
+        "jobUrl": row["job_url"] or "", "jobCompany": row["job_company"] or "", "jobTitle": row["job_title"] or "",
+    }
+
+
+def save_cv(conn, name, ctype, data):
+    """Store a CV file, reusing an identical one (same name and size) if it's already there."""
+    dupe = conn.execute("SELECT * FROM cvs WHERE name = ? AND size = ?", (name, len(data))).fetchone()
+    if dupe and (CV_DIR / dupe["file"]).exists():
+        return cv_meta(dupe)
+    cv_id = uuid.uuid4().hex
+    filename = cv_id + Path(name).suffix.lower()[:10]
+    (CV_DIR / filename).write_bytes(data)
+    conn.execute(
+        "INSERT INTO cvs (id, name, type, size, added_at, file) VALUES (?, ?, ?, ?, ?, ?)",
+        (cv_id, name, ctype, len(data), now_ms(), filename),
+    )
+    return cv_meta(conn.execute("SELECT * FROM cvs WHERE id = ?", (cv_id,)).fetchone())
+
+
+def delete_cv_if_unused(conn, cv_id):
+    if not cv_id:
+        return
+    if conn.execute("SELECT 1 FROM apps WHERE json_extract(data, '$.cvId') = ?", (cv_id,)).fetchone():
+        return
+    row = conn.execute("SELECT file FROM cvs WHERE id = ?", (cv_id,)).fetchone()
+    if row:
+        (CV_DIR / row["file"]).unlink(missing_ok=True)
+        conn.execute("DELETE FROM cvs WHERE id = ?", (cv_id,))
+
+
+def safe_filename(name):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", name).strip()
+    return name[:120] or "file"
+
+
+# ---------- LaTeX ----------
+
+def find_engine(engine):
+    found = shutil.which(engine)
+    if found:
+        return found
+    for d in TEX_DIRS:
+        p = Path(d) / engine
+        if p.exists():
+            return str(p)
+    return None
+
+
+def parse_errors(log):
+    errors, seen = [], set()
+    lines = log.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^\./resume\.tex:(\d+): (.*)", line)
+        if m:
+            item = (int(m.group(1)), m.group(2).strip())
+        elif line.startswith("! "):
+            # Without a file:line prefix, look ahead for "l.<n>" to find the line.
+            ln = next((int(x.group(1)) for x in (re.match(r"^l\.(\d+)", l) for l in lines[i + 1:i + 12]) if x), None)
+            item = (ln, line[2:].strip())
+        else:
+            continue
+        if item[1].startswith("==> Fatal error"):
+            continue
+        if item not in seen:
+            seen.add(item)
+            errors.append({"line": item[0], "message": item[1]})
+        if len(errors) >= 12:
+            break
+    return errors
+
+
+def compile_tex(source, engine):
+    """Returns (pdf_bytes or None, errors, log)."""
+    exe = find_engine(engine)
+    if not exe:
+        return None, [{"line": None, "message": f"{engine} isn't installed on this computer."}], ""
+    with tempfile.TemporaryDirectory(prefix="cv-tracker-") as tmp:
+        tmp = Path(tmp)
+        (tmp / "resume.tex").write_text(source, encoding="utf-8")
+        env = {**os.environ, "PATH": str(Path(exe).parent) + os.pathsep + os.environ.get("PATH", "")}
+        cmd = [exe, "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape", "resume.tex"]
+        try:
+            proc = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return None, [{"line": None, "message": "Compiling took longer than 90 seconds and was stopped."}], ""
+        log_file = tmp / "resume.log"
+        log = log_file.read_text(errors="replace") if log_file.exists() else proc.stdout.decode(errors="replace")
+        errors = parse_errors(log)
+        pdf = tmp / "resume.pdf"
+        if proc.returncode == 0 and pdf.exists():
+            return pdf.read_bytes(), errors, log
+        return None, errors or [{"line": None, "message": "Compiling failed. Open the log for details."}], log
+
+
+JOB_BOARD = jobs.JobBoard(connect)
+
+
+# ---------- HTTP ----------
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    def do_PUT(self):
+        self.dispatch("PUT")
+
+    def do_DELETE(self):
+        self.dispatch("DELETE")
+
+    def is_local(self):
+        return ipaddress.ip_address(self.client_address[0]).is_loopback
+
+    # From this Mac: only requests addressed to localhost. From another device (your phone): only with
+    # the phone key, given once in the link and then kept as a cookie.
+    def allowed(self, url):
+        host = self.headers.get("Host", "")
+        if self.is_local() and host in (f"localhost:{PORT}", f"127.0.0.1:{PORT}"):
+            return True
+        key = phone_key()
+        cookie = re.search(r"(?:^|;\s*)hs_key=([\w-]+)", self.headers.get("Cookie", ""))
+        if cookie and hmac.compare_digest(cookie.group(1), key):
+            return True
+        given = parse_qs(url.query).get("key", [""])[0]
+        if url.path == "/" and given and hmac.compare_digest(given, key):
+            self.send_response(303)
+            self.send_header("Set-Cookie", f"hs_key={key}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Lax")
+            self.send_header("Location", "/")
+            self.end_headers()
+            return None  # already answered
+        return False
+
+    # Also only accept writes from the app itself
+    # (a custom header can't be sent cross-site without a CORS preflight, which we never allow).
+    def dispatch(self, method):
+        url = urlparse(self.path)
+        ok = self.allowed(url)
+        if ok is None:
+            return
+        if not ok:
+            body = ("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                    "<title>Hire Standards</title><body style='font:16px -apple-system,sans-serif;padding:32px;color:#2a1a2a;background:#fbf4f8'>"
+                    "<h2>Hire Standards</h2><p>To open the app on this device, use the phone link: on your Mac, click "
+                    "<b>Phone</b> at the top of the app and scan the code.</p>").encode()
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
+        if not url.path.startswith("/api/"):
+            name = "index.html" if url.path == "/" else url.path.lstrip("/")
+            if method != "GET" or name not in STATIC:
+                return self.send_json({"error": "Not found"}, 404)
+            self.path = "/" + name
+            return super().do_GET()
+        if method != "GET" and self.headers.get("X-Tracker") != "1":
+            return self.send_json({"error": "Forbidden"}, 403)
+        parts = url.path[len("/api/"):].strip("/").split("/")
+        if any(not ID_RE.fullmatch(p) for p in parts[1:]):
+            return self.send_json({"error": "Bad id"}, 400)
+        conn = connect()
+        try:
+            with conn:  # commits on success, rolls back on error
+                self.route(conn, method, parts, parse_qs(url.query))
+        except ApiError as e:
+            self.send_json({"error": str(e)}, e.status)
+        except Exception as e:  # keep the server alive, tell the page what happened
+            self.send_json({"error": f"Server error: {e}"}, 500)
+        finally:
+            conn.close()
+
+    def route(self, conn, method, parts, query):
+        match (method, parts):
+            case ("GET", ["state"]):
+                self.get_state(conn)
+            case ("GET", ["phone"]):
+                if not self.is_local():
+                    raise ApiError(403, "The phone link is only shown on the Mac")
+                ip = lan_ip()
+                self.send_json({"url": f"http://{ip}:{PORT}/?key={phone_key()}" if ip else None})
+            case ("PUT", ["jobs", job_id, "heart"]):
+                conn.execute("INSERT OR IGNORE INTO hearts (job_id, added_at) VALUES (?, ?)", (job_id, now_ms()))
+                self.send_json({"ok": True})
+            case ("DELETE", ["jobs", job_id, "heart"]):
+                conn.execute("DELETE FROM hearts WHERE job_id = ?", (job_id,))
+                self.send_json({"ok": True})
+            case ("PUT", ["apps", app_id]):
+                self.put_app(conn, app_id)
+            case ("DELETE", ["apps", app_id]):
+                self.delete_app(conn, app_id)
+            case ("POST", ["cvs"]):
+                self.post_cv(conn)
+            case ("GET", ["cvs", cv_id]):
+                self.get_cv(conn, cv_id, "download" in query)
+            case ("GET", ["resumes", rid]):
+                self.send_json(self.full_resume(conn, rid))
+            case ("PUT", ["resumes", rid]):
+                self.put_resume(conn, rid)
+            case ("DELETE", ["resumes", rid]):
+                conn.execute("DELETE FROM resumes WHERE id = ?", (rid,))
+                (PDF_DIR / f"{rid}.pdf").unlink(missing_ok=True)
+                self.send_json({"ok": True})
+            case ("POST", ["resumes", rid, "compile"]):
+                self.compile_resume(conn, rid)
+            case ("GET", ["resumes", rid, "pdf"]):
+                row = self.resume_row(conn, rid)
+                self.send_file(PDF_DIR / f"{rid}.pdf", "application/pdf", safe_filename(row["name"]) + ".pdf", "download" in query)
+            case ("POST", ["resumes", rid, "attach"]):
+                self.attach_resume(conn, rid)
+            case ("GET", ["jobs"]):
+                self.send_json(JOB_BOARD.snapshot(conn))
+            case ("GET", ["jobs", "status"]):
+                self.send_json(JOB_BOARD.current_status())
+            case ("POST", ["jobs", "refresh"]):
+                JOB_BOARD.start_refresh()
+                self.send_json(JOB_BOARD.current_status())
+            case ("POST", ["jobs", "saved"]):
+                body = self.read_json()
+                if not (body.get("title") or "").strip():
+                    raise ApiError(400, "A job title is needed")
+                self.send_json(JOB_BOARD.save_job(conn, body))
+            case ("DELETE", ["jobs", job_id]):
+                if not conn.execute("DELETE FROM jobs WHERE id = ? AND source = 'saved'", (job_id,)).rowcount:
+                    raise ApiError(404, "Only jobs you saved yourself can be removed")
+                conn.execute("DELETE FROM hearts WHERE job_id = ?", (job_id,))
+                self.send_json({"ok": True})
+            case ("GET", ["jobs", job_id, "details"]):
+                try:
+                    found = JOB_BOARD.job_details(conn, job_id)
+                except OSError as e:
+                    raise ApiError(502, f"Couldn't reach the company's job page: {e}")
+                if found is None:
+                    raise ApiError(404, "Job not found")
+                self.send_json(found)
+            case ("POST", ["jobs", "read-link"]):
+                url = (self.read_json().get("url") or "").strip()
+                if not re.match(r"https?://", url):
+                    raise ApiError(400, "That doesn't look like a web link")
+                self.send_json(jobs.read_job_link(conn, url))
+            case ("POST", ["lookup"]):
+                url = (self.read_json().get("url") or "").strip()
+                if not re.match(r"https?://", url):
+                    raise ApiError(400, "That doesn't look like a web link")
+                self.send_json(jobs.lookup_link(conn, url))
+            case ("POST", ["resumes", rid, "ats"]):
+                self.ats_check(conn, rid)
+            case _:
+                raise ApiError(404, "Not found")
+
+    # ----- applications & CVs -----
+
+    def get_state(self, conn):
+        self.send_json({
+            "apps": [json.loads(r["data"]) for r in conn.execute("SELECT data FROM apps")],
+            "cvs": [cv_meta(r) for r in conn.execute("SELECT * FROM cvs")],
+            "resumes": [resume_meta(r) for r in conn.execute("SELECT * FROM resumes")],
+        })
+
+    def put_app(self, conn, app_id):
+        app = self.read_json()
+        app["id"] = app_id
+        prev = conn.execute("SELECT json_extract(data, '$.cvId') AS cv FROM apps WHERE id = ?", (app_id,)).fetchone()
+        conn.execute(
+            "INSERT INTO apps (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            (app_id, json.dumps(app)),
+        )
+        if prev and prev["cv"] != app.get("cvId"):
+            delete_cv_if_unused(conn, prev["cv"])
+        if app.get("link"):  # a resume tailored from the job board now belongs to this application
+            conn.execute("UPDATE resumes SET app_id = ? WHERE job_url = ? AND app_id IS NULL", (app_id, app["link"]))
+        self.send_json(app)
+
+    def delete_app(self, conn, app_id):
+        prev = conn.execute("SELECT json_extract(data, '$.cvId') AS cv FROM apps WHERE id = ?", (app_id,)).fetchone()
+        conn.execute("DELETE FROM apps WHERE id = ?", (app_id,))
+        conn.execute("UPDATE resumes SET app_id = NULL WHERE app_id = ?", (app_id,))
+        if prev:
+            delete_cv_if_unused(conn, prev["cv"])
+        self.send_json({"ok": True})
+
+    def post_cv(self, conn):
+        name = safe_filename(unquote(self.headers.get("X-Filename", "")))
+        data = self.read_body()
+        if not data:
+            raise ApiError(400, "Empty file")
+        self.send_json(save_cv(conn, name, self.headers.get("Content-Type", "application/octet-stream"), data))
+
+    def get_cv(self, conn, cv_id, download):
+        row = conn.execute("SELECT * FROM cvs WHERE id = ?", (cv_id,)).fetchone()
+        if not row:
+            raise ApiError(404, "CV not found")
+        self.send_file(CV_DIR / row["file"], row["type"] or "application/octet-stream", row["name"], download)
+
+    # ----- resumes -----
+
+    def resume_row(self, conn, rid):
+        row = conn.execute("SELECT * FROM resumes WHERE id = ?", (rid,)).fetchone()
+        if not row:
+            raise ApiError(404, "Resume not found")
+        return row
+
+    def full_resume(self, conn, rid):
+        row = self.resume_row(conn, rid)
+        return {**resume_meta(row), "source": row["source"], "requirements": row["requirements"] or "", "jobTitle": row["job_title"] or ""}
+
+    def ats_check(self, conn, rid):
+        row = self.resume_row(conn, rid)
+        body = self.read_json()
+        requirements, job_title = body.get("requirements") or "", body.get("jobTitle") or ""
+        conn.execute("UPDATE resumes SET requirements = ?, job_title = ? WHERE id = ?", (requirements, job_title, rid))
+        pdf = PDF_DIR / f"{rid}.pdf"
+        self.send_json(ats.analyze(row["source"], row["engine"], requirements, job_title, pdf.read_bytes() if pdf.exists() else None))
+
+    def put_resume(self, conn, rid):
+        body = self.read_json()
+        row = conn.execute("SELECT * FROM resumes WHERE id = ?", (rid,)).fetchone()
+        cur = dict(row) if row else {"name": "Untitled resume", "app_id": None, "engine": "pdflatex", "source": "", "compiled_at": None}
+        engine = body.get("engine", cur["engine"])
+        if engine not in ENGINES:
+            raise ApiError(400, "Unknown LaTeX engine")
+        conn.execute(
+            """INSERT INTO resumes (id, name, app_id, engine, source, updated_at, compiled_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET name = excluded.name, app_id = excluded.app_id, engine = excluded.engine,
+               source = excluded.source, updated_at = excluded.updated_at""",
+            (rid, (body.get("name") or cur["name"]).strip()[:200], body.get("appId", cur["app_id"]), engine,
+             body.get("source", cur["source"]), now_ms(), cur["compiled_at"]),
+        )
+        for key, column in (("requirements", "requirements"), ("jobTitle", "job_title"), ("jobUrl", "job_url"), ("jobCompany", "job_company")):
+            if key in body:
+                conn.execute(f"UPDATE resumes SET {column} = ? WHERE id = ?", ((body[key] or "")[:20000], rid))
+        self.send_json(resume_meta(self.resume_row(conn, rid)))
+
+    def compile_resume(self, conn, rid):
+        row = self.resume_row(conn, rid)
+        pdf, errors, log = compile_tex(row["source"], row["engine"])
+        if pdf:
+            (PDF_DIR / f"{rid}.pdf").write_bytes(pdf)
+            conn.execute("UPDATE resumes SET compiled_at = ? WHERE id = ?", (now_ms(), rid))
+        self.send_json({"ok": bool(pdf), "errors": errors, "log": log[-30000:], "resume": resume_meta(self.resume_row(conn, rid))})
+
+    def attach_resume(self, conn, rid):
+        """Save the compiled PDF as the CV sent with an application (a snapshot: later edits don't change it)."""
+        row = self.resume_row(conn, rid)
+        app_id = self.read_json().get("appId")
+        app_row = conn.execute("SELECT data FROM apps WHERE id = ?", (app_id,)).fetchone()
+        pdf = PDF_DIR / f"{rid}.pdf"
+        if not app_row:
+            raise ApiError(404, "Application not found")
+        if not pdf.exists():
+            raise ApiError(400, "Compile the resume first")
+        cv = save_cv(conn, safe_filename(row["name"]) + ".pdf", "application/pdf", pdf.read_bytes())
+        app = json.loads(app_row["data"])
+        prev = app.get("cvId")
+        app["cvId"] = cv["id"]
+        app["updatedAt"] = now_ms()
+        conn.execute("UPDATE apps SET data = ? WHERE id = ?", (json.dumps(app), app_id))
+        if prev != cv["id"]:
+            delete_cv_if_unused(conn, prev)
+        self.send_json({"cv": cv, "app": app})
+
+    # ----- plumbing -----
+
+    def read_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_UPLOAD:
+            raise ApiError(413, "File is larger than 25 MB")
+        return self.rfile.read(n) if n else b""
+
+    def read_json(self):
+        try:
+            data = json.loads(self.read_body() or b"{}")
+        except ValueError:
+            raise ApiError(400, "Invalid JSON")
+        if not isinstance(data, dict):
+            raise ApiError(400, "Expected an object")
+        return data
+
+    def send_json(self, obj, status=200):
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_file(self, path, ctype, filename, download=False):
+        if not path.exists():
+            raise ApiError(404, "File not found")
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        disposition = "attachment" if download else "inline"
+        self.send_header("Content-Disposition", f"{disposition}; filename*=UTF-8''{quote(filename)}")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def main():
+    init_db()
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    except OSError:
+        print(f"Port {PORT} is busy. Is the tracker already running? Open http://localhost:{PORT}")
+        raise SystemExit(1)
+    print(f"Hire Standards is running at http://localhost:{PORT}  (press Ctrl+C to stop)")
+    print("To open it on your phone (same Wi-Fi), click Phone at the top of the app.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()

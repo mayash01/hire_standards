@@ -1,0 +1,707 @@
+"""Job board: open roles in Israel, pulled from companies' public career-site feeds.
+
+The companies live in job-sources.json; add one with its ATS ("greenhouse", "lever",
+"ashby" or "smartrecruiters") and the slug from its careers page URL.
+
+Also here: jobs you save yourself from LinkedIn (via the "Save to Applied" bookmark),
+and looking up a job link to fill in an application.
+"""
+import html
+import json
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from html.parser import HTMLParser
+from pathlib import Path
+
+SOURCES_FILE = Path(__file__).resolve().parent / "job-sources.json"
+USER_AGENT = "Mozilla/5.0 (personal job-application tracker)"
+MAX_AGE_DAYS = 30  # older postings aren't kept on the board
+
+ISRAEL = re.compile(
+    r"israel|tel[\s-]?aviv|herzl?iya|haifa|jerusalem|petah|petach|ramat[\s-]gan|ra'?anana|netanya|rehovot|"
+    r"yokneam|yoqneam|kfar[\s-]saba|hod[\s-]hasharon|be'?er[\s-]?sheva|beersheba|caesarea|airport city|or yehuda|"
+    r"rosh ha'?ayin|modi'?in|holon|bnei brak|givatayim|\blod\b|ness? ziona|\bTLV\b",
+    re.I,
+)
+
+# Fields come from the job title. The department adds R&D (an engineer in R&D is both), and fills in
+# the other fields only when the title alone doesn't place the job. Jobs matching nothing are left out.
+FIELDS = ["R&D", "Data", "Product", "Business", "Sales", "Engineering"]
+TITLE_RULES = {
+    "R&D": r"\bR&D\b|research|algorithm",
+    "Data": r"\bdata\b|analyst|analytics|\bBI\b|machine learning|\bML\b|\bAI\b|scientist|algorithm",
+    "Product": r"\bproduct (manager|owner|lead|director|designer|analyst|operations|marketing|management)|head of product|VP,? product|chief product|\bUX\b|\bUI\b|\bPM\b",
+    "Business": r"business|operations|financ|accountant|controller|FP&A|marketing|partnership|strategy|customer success|growth|revenue|procurement|payroll",
+    "Sales": r"sales|account executive|business development rep|\b[SB]DR\b|pre-?sales|solutions? (engineer|consultant|architect)|account manager|channel|partner manager",
+    "Engineering": r"engineer|developer|devops|\bSRE\b|\bQA\b|architect|programmer|firmware|hardware|back[\s-]?end|front[\s-]?end|full[\s-]?stack|tech(nical)? lead",
+}
+DEPT_RULES = {
+    "R&D": r"R&D|research|engineering|development|software|algorithm|technology|\bCTO\b",
+    "Data": r"\bdata\b|analytics|\bBI\b|machine learning|\bAI\b",
+    "Product": r"\bproduct\b",
+    "Business": r"business|operations|finance|marketing|partnership|strategy|customer success|G&A",
+    "Sales": r"sales|pre-?sales|revenue",
+}
+NOT_BUSINESS = re.compile(r"\bHR\b|recruit|talent|people partner|human resources", re.I)
+
+
+def classify(title, department):
+    by_title = {f for f in FIELDS if re.search(TITLE_RULES[f], title, re.I)}
+    by_dept = {f for f, rule in DEPT_RULES.items() if department and re.search(rule, department, re.I)}
+    chosen = by_title | ({"R&D"} & by_dept) if by_title else by_dept
+    fields = [f for f in FIELDS if f in chosen]
+    if "Business" in fields and NOT_BUSINESS.search(title):
+        fields.remove("Business")
+    return fields
+
+
+# ---------- years of experience ----------
+
+YEARS_EN = re.compile(r"(\d{1,2})\s*(?:\+|plus)?\s*(?:(?:-|–|to)\s*\d{1,2}\s*)?\+?\s*(?:years?|yrs?)\b", re.I)
+YEARS_HE = re.compile(r"(\d{1,2})\s*\+?\s*שנ(?:ות|ים)")
+EXPERIENCE_CONTEXT = re.compile(r"experience|background|track record|hands[\s-]on|working|proven|ניסיון", re.I)
+NICE_TO_HAVE = re.compile(r"advantage|nice[\s-]to[\s-]have|preferred|bonus|a plus|desirable|יתרון", re.I)
+YEARS_AS_WORK = re.compile(r"\s+(of|in|as|with|working|building|leading|managing|developing)\b", re.I)  # "3+ years in sales"
+SENIOR_TITLE = re.compile(r"\b(director|VP|vice president|head of|principal|chief|staff)\b", re.I)
+
+
+def required_years(text):
+    """The most years of experience the job *requires* (ignoring nice-to-haves), or None if it doesn't say."""
+    best = None
+    for part in re.split(r"\n|•|(?<=[.;])\s", text or ""):
+        main = re.sub(r"\([^)]*\)", "", part)  # "(X is a plus)" asides don't make the whole line optional
+        if NICE_TO_HAVE.search(main):
+            continue
+        for m in [*YEARS_EN.finditer(part), *YEARS_HE.finditer(part)]:
+            n = int(m.group(1))
+            about_work = EXPERIENCE_CONTEXT.search(part) or YEARS_AS_WORK.match(part, m.end())
+            if 0 < n <= 20 and about_work:
+                best = max(best or 0, n)
+    return best
+
+
+# ---------- fetching ----------
+
+def get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=25) as res:
+        return json.load(res)
+
+
+def iso_ms(value):
+    if not value:
+        return None
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def job(src, job_id, title, location, url, department, posted):
+    title = (title or "").strip()
+    return {
+        "id": f"{src['ats']}_{src['slug']}_{job_id}",
+        "title": title,
+        "company": src["company"],
+        "location": location,
+        "url": url,
+        "department": department or "",
+        "postedAt": posted,
+        "fields": classify(title, department or ""),
+    }
+
+
+class _Text(HTMLParser):
+    BLOCK = {"p", "div", "br", "h1", "h2", "h3", "h4", "h5", "ul", "ol", "tr", "section"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "li":
+            self.parts.append("\n• ")
+        elif tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def html_to_text(markup):
+    p = _Text()
+    p.feed(markup or "")
+    text = "".join(p.parts).replace("\xa0", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n\s*(\n\s*)+", "\n\n", text)
+    return "\n".join(line.strip() for line in text.strip().splitlines())
+
+
+def lever_text(j):
+    parts = [j.get("descriptionPlain", "")]
+    for lst in j.get("lists", []):
+        parts.append(f"{lst.get('text', '')}\n{html_to_text(lst.get('content', ''))}")
+    parts.append(j.get("additionalPlain", ""))
+    return "\n\n".join(p.strip() for p in parts if p and p.strip())
+
+
+def ashby_text(j):
+    return j.get("descriptionPlain") or html_to_text(j.get("descriptionHtml", ""))
+
+
+def details(company_desc="", job_desc="", **extra):
+    # Some feeds publish placeholders like "..." instead of a description; treat those as empty.
+    real = lambda text: text if len(re.sub(r"[\W_]+", "", text or "")) >= 20 else ""
+    return {"companyDesc": real(company_desc)[:1500], "jobDesc": real(job_desc)[:6000], **extra}
+
+
+def fetch_greenhouse(src):
+    data = get_json(f"https://boards-api.greenhouse.io/v1/boards/{src['slug']}/departments")
+    seen, out = set(), []
+    for dept in data.get("departments", []):
+        for j in dept.get("jobs", []):
+            loc = (j.get("location") or {}).get("name", "")
+            if j["id"] in seen or not ISRAEL.search(loc):
+                continue
+            seen.add(j["id"])
+            dept_name = "" if dept.get("name") == "No Department" else dept.get("name", "")
+            out.append(job(src, j["id"], j.get("title"), loc, j.get("absolute_url"), dept_name,
+                           iso_ms(j.get("first_published") or j.get("updated_at"))))
+    return out
+
+
+def fetch_lever(src):
+    out = []
+    for j in get_json(f"https://api.lever.co/v0/postings/{src['slug']}?mode=json"):
+        cats = j.get("categories") or {}
+        locs = [cats.get("location") or ""] + (cats.get("allLocations") or [])
+        il = next((l for l in locs if ISRAEL.search(l)), None)
+        if not il:
+            continue
+        dept = " / ".join(x for x in (cats.get("department"), cats.get("team")) if x)
+        item = job(src, j["id"], j.get("text"), il, j.get("hostedUrl"), dept, j.get("createdAt"))
+        item["_details"] = details(job_desc=lever_text(j))  # the list already has the description
+        out.append(item)
+    return out
+
+
+def fetch_ashby(src):
+    out = []
+    for j in get_json(f"https://api.ashbyhq.com/posting-api/job-board/{src['slug']}").get("jobs", []):
+        if j.get("isListed") is False:
+            continue
+        locs = [j.get("location") or ""] + [s.get("location", "") for s in j.get("secondaryLocations") or []]
+        il = next((l for l in locs if ISRAEL.search(l)), None)
+        if not il:
+            continue
+        dept = " / ".join(x for x in (j.get("department"), j.get("team")) if x)
+        item = job(src, j["id"], j.get("title"), il, j.get("jobUrl"), dept, iso_ms(j.get("publishedAt")))
+        item["_details"] = details(job_desc=ashby_text(j))
+        out.append(item)
+    return out
+
+
+def fetch_smartrecruiters(src):
+    out, offset = [], 0
+    while True:
+        data = get_json(f"https://api.smartrecruiters.com/v1/companies/{src['slug']}/postings?country=il&limit=100&offset={offset}")
+        for j in data.get("content", []):
+            loc = j.get("location") or {}
+            where = ", ".join(x for x in (loc.get("city"), "Israel") if x)
+            dept = (j.get("department") or {}).get("label") or (j.get("function") or {}).get("label", "")
+            out.append(job(src, j["id"], j.get("name"), where, f"https://jobs.smartrecruiters.com/{src['slug']}/{j['id']}",
+                           dept, iso_ms(j.get("releasedDate"))))
+        offset += 100
+        if offset >= data.get("totalFound", 0) or offset >= 500:
+            return out
+
+
+FETCHERS = {"greenhouse": fetch_greenhouse, "lever": fetch_lever, "ashby": fetch_ashby, "smartrecruiters": fetch_smartrecruiters}
+
+
+def fetch_details(job_id):
+    """Description (and title/company when the feed has them) for a feed job id made by job()."""
+    ats, slug, jid = job_id.split("_", 2)
+    if ats == "greenhouse":
+        j = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{jid}")
+        return details(job_desc=html_to_text(html.unescape(j.get("content", ""))), title=j.get("title", ""), company=j.get("company_name", ""))
+    if ats == "lever":
+        j = get_json(f"https://api.lever.co/v0/postings/{slug}/{jid}")
+        return details(job_desc=lever_text(j), title=j.get("text", ""))
+    if ats == "ashby":
+        board = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+        j = next((x for x in board.get("jobs", []) if x.get("id") == jid), {})
+        return details(job_desc=ashby_text(j), title=j.get("title", ""))
+    if ats == "smartrecruiters":
+        j = get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{jid}")
+        sections = j.get("jobAd", {}).get("sections", {})
+        text = lambda k: html_to_text((sections.get(k) or {}).get("text", ""))
+        return details(text("companyDescription"), f"{text('jobDescription')}\n\n{text('qualifications')}".strip(),
+                       title=j.get("name", ""), company=(j.get("company") or {}).get("name", ""))
+    return details()
+
+
+# ---------- the board: refresh in the background ----------
+
+class JobBoard:
+    def __init__(self, connect):
+        self.connect = connect
+        self.lock = threading.Lock()
+        self.status = {"running": False, "phase": "", "done": 0, "total": 0, "errors": []}
+
+    def load_sources(self):
+        return json.loads(SOURCES_FILE.read_text())
+
+    def set_status(self, **kw):
+        with self.lock:
+            self.status.update(kw)
+
+    def tick(self):
+        with self.lock:
+            self.status["done"] += 1
+
+    def start_refresh(self):
+        with self.lock:
+            if self.status["running"]:
+                return
+            self.status = {"running": True, "phase": "companies", "done": 0, "total": len(self.load_sources()), "errors": []}
+        threading.Thread(target=self._refresh, daemon=True).start()
+
+    def _refresh(self):
+        started = int(time.time() * 1000)
+        cutoff = started - MAX_AGE_DAYS * 86400000
+        sources = self.load_sources()
+        results = {}
+
+        def read_feed(src):
+            try:
+                results[f"{src['ats']}_{src['slug']}"] = FETCHERS[src["ats"]](src)
+            except Exception as e:
+                with self.lock:
+                    self.status["errors"].append(f"{src['company']}: {e}")
+            finally:
+                self.tick()
+
+        try:
+            with ThreadPoolExecutor(6) as pool:
+                list(pool.map(read_feed, sources))
+
+            # Keep recent jobs in our fields, and read the description of any we haven't seen before.
+            for source, jobs in results.items():
+                results[source] = [j for j in jobs if j["fields"] and (j["postedAt"] or started) >= cutoff]
+            conn = self.connect()
+            cached = {r["id"]: json.loads(r["details"]) for r in conn.execute("SELECT id, details FROM jobs WHERE details IS NOT NULL")}
+            conn.close()
+            todo = [j for jobs in results.values() for j in jobs if j["id"] not in cached and "_details" not in j]
+            self.set_status(phase="descriptions", done=0, total=len(todo))
+
+            def describe(j):
+                try:
+                    j["_details"] = fetch_details(j["id"])
+                except Exception:
+                    pass  # try again on the next refresh
+                finally:
+                    self.tick()
+
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(describe, todo))
+
+            conn = self.connect()
+            with conn:
+                for source, jobs in results.items():
+                    for j in jobs:
+                        d = j.pop("_details", None) or cached.get(j["id"])
+                        j["years"] = required_years(d["jobDesc"]) if d else None
+                        j["senior"] = bool(SENIOR_TITLE.search(j["title"]))
+                        conn.execute(
+                            """INSERT INTO jobs (id, source, data, details, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?)
+                               ON CONFLICT(id) DO UPDATE SET data = excluded.data, last_seen = excluded.last_seen,
+                               details = COALESCE(excluded.details, jobs.details)""",
+                            (j["id"], source, json.dumps(j), json.dumps(d) if d else None, started, started),
+                        )
+                    # Roles that closed (or got too old) since the last refresh of a feed we just read.
+                    conn.execute("DELETE FROM jobs WHERE source = ? AND last_seen < ?", (source, started))
+                current = [f"{s['ats']}_{s['slug']}" for s in sources] + ["saved"]
+                conn.execute(f"DELETE FROM jobs WHERE source NOT IN ({','.join('?' * len(current))})", current)
+                conn.execute("DELETE FROM hearts WHERE job_id NOT IN (SELECT id FROM jobs)")  # jobs that closed
+                conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('jobs_first_refresh', ?)", (str(started),))
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('jobs_refreshed', ?)", (str(int(time.time() * 1000)),))
+            conn.close()
+        except Exception as e:
+            with self.lock:
+                self.status["errors"].append(f"Saving jobs failed: {e}")
+        finally:
+            self.set_status(running=False, phase="")
+
+    def snapshot(self, conn):
+        meta = dict(conn.execute("SELECT key, value FROM meta WHERE key LIKE 'jobs_%'").fetchall())
+        first = int(meta.get("jobs_first_refresh", 0))
+        now = time.time() * 1000
+        jobs = []
+        hearts = {r[0]: r[1] for r in conn.execute("SELECT job_id, added_at FROM hearts")}
+        for row in conn.execute("SELECT id, data, source, first_seen FROM jobs"):
+            j = json.loads(row["data"])
+            j["firstSeen"] = row["first_seen"]
+            j["heartedAt"] = hearts.get(row["id"])
+            j["isNew"] = row["source"] != "saved" and row["first_seen"] > first and now - row["first_seen"] < 3 * 86400000
+            jobs.append(j)
+        return {
+            "jobs": jobs,
+            "refreshedAt": int(meta["jobs_refreshed"]) if "jobs_refreshed" in meta else None,
+            "companies": len(self.load_sources()),
+            "status": self.current_status(),
+        }
+
+    def current_status(self):
+        with self.lock:
+            return dict(self.status, errors=list(self.status["errors"]))
+
+    def job_details(self, conn, job_id):
+        row = conn.execute("SELECT details FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        if row["details"]:
+            d = json.loads(row["details"])
+        else:
+            d = fetch_details(job_id)
+            conn.execute("UPDATE jobs SET details = ? WHERE id = ?", (json.dumps(d), job_id))
+        return {**d, "jobDesc": role_only(d.get("jobDesc", ""))}
+
+    def save_job(self, conn, body):
+        """A job or hiring post you saved yourself (e.g. from LinkedIn)."""
+        title = (body.get("title") or "").strip()[:200]
+        description = (body.get("description") or "").strip()
+        now = int(time.time() * 1000)
+        posted = body.get("postedAt")
+        j = {
+            "id": f"saved_user_{uuid.uuid4().hex}",
+            "title": title,
+            "company": (body.get("company") or "").strip()[:200],
+            "location": (body.get("location") or "").strip()[:200],
+            "url": (body.get("url") or "").strip(),
+            "department": "",
+            "postedAt": posted if isinstance(posted, int) and 0 < posted <= now else now,
+            "fields": classify(title, ""),
+            "origin": (body.get("origin") or "Saved").strip()[:40],
+            "saved": True,
+            "years": required_years(description),
+            "senior": bool(SENIOR_TITLE.search(title)),
+        }
+        conn.execute(
+            "INSERT INTO jobs (id, source, data, details, first_seen, last_seen) VALUES (?, 'saved', ?, ?, ?, ?)",
+            (j["id"], json.dumps(j), json.dumps(details(body.get("companyDesc") or "", description)), now, now),
+        )
+        return j
+
+
+# ---------- looking up a job link (fills in an application) ----------
+
+JOB_SITES = ("greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com", "comeet.com", "comeet.co", "linkedin.com",
+             "indeed.com", "glassdoor.com", "myworkdayjobs.com", "workday.com", "bamboohr.com", "breezy.hr",
+             "workable.com", "recruitee.com", "jobvite.com", "icims.com", "alljobs.co.il", "drushim.co.il")
+ATS_LINKS = [
+    (re.compile(r"(?:boards|job-boards)\.greenhouse\.io/([\w-]+)/jobs/(\d+)"), "greenhouse"),
+    (re.compile(r"jobs\.lever\.co/([\w-]+)/([0-9a-f-]{36})"), "lever"),
+    (re.compile(r"jobs\.ashbyhq\.com/([\w.%-]+)/([0-9a-f-]{36})"), "ashby"),
+    (re.compile(r"jobs\.smartrecruiters\.com/([\w-]+)/(\d+)"), "smartrecruiters"),
+]
+
+
+class _Meta(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta, self.title, self._in_title = {}, "", False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta":
+            key = (a.get("property") or a.get("name") or "").lower()
+            if key and a.get("content") and key not in self.meta:
+                self.meta[key] = html.unescape(a["content"]).strip()
+        elif tag == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+
+
+def page_meta(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/130 Safari/537.36",
+                                               "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=10) as res:
+        if "html" not in (res.headers.get("Content-Type") or ""):
+            return {}, ""
+        raw = res.read(1_500_000).decode(res.headers.get_content_charset() or "utf-8", errors="replace")
+    p = _Meta()
+    p.feed(raw)
+    return p.meta, " ".join(p.title.split())
+
+
+def company_homepage(host):
+    """careers.acme.co.il -> https://acme.co.il"""
+    labels = host.lower().removeprefix("www.").split(".")
+    keep = 3 if len(labels) >= 3 and labels[-2] in ("co", "com", "org", "ac", "net", "gov") else 2
+    return "https://" + ".".join(labels[-keep:])
+
+
+def about_section(text, company):
+    """The 'About us' part of a job description, if it has one."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text or "") if p.strip()]
+    heading = re.compile(rf"^(about\b.*|who we are|the company|company description|our story|{re.escape(company or '~')})\s*:?$", re.I)
+    for i, p in enumerate(paras[:15]):
+        lines = p.splitlines()
+        if len(lines[0]) < 50 and heading.match(lines[0].strip()):
+            body = " ".join(lines[1:]).strip() or (paras[i + 1] if i + 1 < len(paras) else "")
+            if len(body) > 60:
+                return trim_sentences(body)
+    about_the_job = re.compile(r"looking for|seeking|hiring|join (our|the)|this role|you will|you'll|we're searching", re.I)
+    for p in paras[:3]:
+        if company and company.lower() in p.lower() and re.search(r"\b(is|are)\b", p) and len(p) > 80 and not about_the_job.search(p):
+            return trim_sentences(p)
+    return ""
+
+
+def guess_homepage(company):
+    """For jobs hosted on a job site: try the likely company domains, and only accept a page that names the company."""
+    name = re.sub(r"[^a-z0-9]", "", (company or "").lower())
+    if len(name) < 3:
+        return {}
+    for tld in ("com", "co.il", "io", "ai"):
+        try:
+            meta, title = page_meta(f"https://{name}.{tld}")
+        except Exception:
+            continue
+        if name in re.sub(r"[^a-z0-9]", "", (meta.get("og:site_name", "") + title).lower()):
+            return meta
+    return {}
+
+
+def trim_sentences(text, limit=700):
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    return cut[: cut.rfind(". ") + 1] or cut + "…"
+
+
+def lookup_link(conn, url):
+    """Company name, title, company description and requirements for a job link, as far as they can be found."""
+    out = {"company": "", "title": "", "companyDesc": "", "jobDesc": ""}
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+
+    # 1. A job that's already on the board (including ones saved from LinkedIn).
+    gh_jid = urllib.parse.parse_qs(parsed.query).get("gh_jid", [None])[0]
+    for row in conn.execute("SELECT id, data, details FROM jobs"):
+        d = json.loads(row["data"])
+        if d.get("url") == url or (gh_jid and row["id"].startswith("greenhouse_") and row["id"].endswith(f"_{gh_jid}")):
+            det = json.loads(row["details"]) if row["details"] else {}
+            out.update(company=d["company"], title=d["title"], jobDesc=det.get("jobDesc", ""), companyDesc=det.get("companyDesc", ""))
+            break
+
+    # 2. A link to a job-feed site we can read.
+    if not out["jobDesc"]:
+        for pattern, ats in ATS_LINKS:
+            m = pattern.search(url)
+            if m:
+                try:
+                    det = fetch_details(f"{ats}_{urllib.parse.unquote(m.group(1))}_{m.group(2)}")
+                    out.update({k: v for k, v in det.items() if v and not out.get(k)})
+                except Exception:
+                    pass
+                break
+
+    # 2b. A LinkedIn job page (public pages can be read without signing in).
+    if not out["jobDesc"] and host.endswith("linkedin.com") and (m := LINKEDIN_JOB_ID.search(url)):
+        try:
+            j = read_linkedin_job(m.group(1))
+            out.update({k: v for k, v in (("company", j["company"]), ("title", j["title"]), ("jobDesc", j["description"])) if v and not out[k]})
+        except Exception:
+            pass
+
+    # 3. The page itself, and the company's own homepage.
+    on_job_site = any(host == s or host.endswith("." + s) for s in JOB_SITES)
+    meta = {}
+    if "linkedin.com" not in host:
+        try:
+            # Page titles on career sites are often just "Careers | Acme", so only the company name is taken from here.
+            meta, _ = page_meta(url)
+            out["company"] = out["company"] or meta.get("og:site_name", "")
+        except Exception:
+            pass
+
+    if not out["companyDesc"]:
+        out["companyDesc"] = about_section(out["jobDesc"], out["company"])
+    if not out["companyDesc"] and host and not on_job_site:
+        try:
+            home, _ = page_meta(company_homepage(host))
+            out["companyDesc"] = home.get("og:description") or home.get("description", "")
+        except Exception:
+            pass
+    if not out["companyDesc"] and not on_job_site:
+        out["companyDesc"] = meta.get("og:description") or meta.get("description", "")
+    if not out["companyDesc"] and on_job_site:
+        home = guess_homepage(out["company"])
+        out["companyDesc"] = home.get("og:description") or home.get("description", "")
+    out["companyDesc"] = trim_sentences(out["companyDesc"])
+    out["jobDesc"] = role_only(out["jobDesc"])
+    return out
+
+
+# ---------- adding a job from a link (LinkedIn, company sites, anything) ----------
+
+LINKEDIN_JOB_ID = re.compile(r"(?:currentJobId=|/jobs/view/(?:[^/?#]*?-)?)(\d{8,})")
+AGO = re.compile(r"(\d+)\s+(minute|hour|day|week|month)s?\s+ago", re.I)
+AGO_MS = {"minute": 60e3, "hour": 3600e3, "day": 86400e3, "week": 7 * 86400e3, "month": 30 * 86400e3}
+HIRING_TITLE = re.compile(r"(?:hiring(?: an?)?:?|looking for|seeking|searching for)\s+(?:an?\s+|our\s+(?:next|new)\s+)?"
+                          r"([A-Z][\w/&+.\- ]{2,48}?)(?=[.,!:\n(]|\s+(?:to|who|with|in|at|for)\s|$)", re.I)
+
+
+def fetch_html(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 "
+                                                             "(KHTML, like Gecko) Chrome/130 Safari/537.36", "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=12) as res:
+        return res.read(2_000_000).decode(res.headers.get_content_charset() or "utf-8", errors="replace")
+
+
+def _by_class(page, cls, tags="h1|h2|h3|a|span|div"):
+    m = re.search(rf'class="[^"]*\b{cls}\b[^"]*"[^>]*>(.*?)</({tags})>', page, re.S)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))).split()) if m else ""
+
+
+def read_linkedin_job(job_id):
+    url = f"https://www.linkedin.com/jobs/view/{job_id}/"
+    page = fetch_html(url)
+    desc = re.search(r'class="[^"]*show-more-less-html__markup[^"]*"[^>]*>(.*?)</div>', page, re.S)
+    ago = AGO.search(_by_class(page, "posted-time-ago__text"))
+    out = {
+        "url": url,
+        "title": _by_class(page, "top-card-layout__title"),
+        "company": _by_class(page, "topcard__org-name-link") or _by_class(page, "topcard__flavor"),
+        "location": _by_class(page, "topcard__flavor--bullet"),
+        "description": html_to_text(desc.group(1)) if desc else "",
+        "postedAt": int(time.time() * 1000 - int(ago.group(1)) * AGO_MS[ago.group(2).lower()]) if ago else None,
+        "origin": "LinkedIn job",
+    }
+    if not out["title"]:  # LinkedIn sometimes answers with a sign-in page instead
+        raise ValueError("LinkedIn didn't show this job without signing in")
+    return out
+
+
+def read_job_link(conn, url):
+    """Everything we can fill in for the 'Add from link' dialog. `readable` is False when the page couldn't be read."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host.endswith("linkedin.com"):
+        m = LINKEDIN_JOB_ID.search(url)
+        if m:
+            try:
+                job = read_linkedin_job(m.group(1))
+                home = guess_homepage(job["company"])
+                return {**job, "description": role_only(job["description"]), "companyDesc": trim_sentences(home.get("og:description") or home.get("description", "")), "readable": True}
+            except Exception as e:
+                return {"url": url, "origin": "LinkedIn job", "readable": False, "message": f"{e}. Paste the job text below instead."}
+        # A post: public posts show their text in the page's description.
+        try:
+            meta, _ = page_meta(url)
+        except Exception:
+            meta = {}
+        text = meta.get("og:description") or meta.get("description", "")
+        title = HIRING_TITLE.search(text)
+        author = re.sub(r"\s+on LinkedIn.*$", "", meta.get("og:title", ""), flags=re.S).strip()
+        return {
+            "url": url, "origin": "LinkedIn post", "title": title.group(1).strip() if title else "",
+            "description": f"Posted by {author}\n\n{text}".strip() if author and text else text,
+            "readable": bool(text),
+            "message": "" if text else "LinkedIn didn't show this post without signing in. Paste the post text below instead.",
+        }
+    info = lookup_link(conn, url)
+    title = info["title"]
+    if not title:
+        try:
+            meta, page_title = page_meta(url)
+            title = meta.get("og:title") or page_title
+        except Exception:
+            pass
+    return {
+        "url": url, "origin": host.removeprefix("www."), "title": title, "company": info["company"],
+        "description": info["jobDesc"], "companyDesc": info["companyDesc"], "readable": bool(title or info["jobDesc"]),
+        "message": "" if info["jobDesc"] else "Couldn't find the job description on that page. Paste it below if you want it saved.",
+    }
+
+
+# ---------- keeping only the role & requirements from a job description ----------
+
+ROLE_HEADING = re.compile(
+    r"^(about the (role|job|position|team|opportunity)|the (role|position|opportunity|team)|role (summary|overview|description)|"
+    r"position (summary|overview)|job description|(so, )?what'?s the role all about|what you('ll| will) (do|be doing|need|bring)|"
+    r"what you (do|have|bring|need)|how (you'll|you will|will you) make an impact|(key |main )?responsibilities|"
+    r"your (role|mission|responsibilities|day[- ]to[- ]day)|in this role|day[- ]to[- ]day|requirements|"
+    r"(minimum |basic |preferred |required )?qualifications|who (you are|we seek|we're looking for)|what we('re| are) looking for|"
+    r"about you|you (have|are|bring|will)|have you got what it takes|to thrive in this role|must[- ]haves?|nice[- ]to[- ]haves?|"
+    r"advantages?|bonus( points)?|it'?s a plus|experience( (&|and) skills)?|skills( (&|and) experience)?|(our )?tech stack|why this role)\b",
+    re.I,
+)
+OTHER_HEADING = re.compile(
+    r"^(about (us|[^:]{1,40})$|who we are|who [\w .&-]{1,30} is$|our (story|mission|values|culture|privacy)|the company|"
+    r"company (description|overview)|why (join|work)|why .{0,40}\?$|why you'?ll love|joining .* is|what'?s in it for you|what we offer|"
+    r"we offer|(our |the )?benefits|perks|enjoy |compensation|salary|pay (range|transparency)|equal (employment )?opportunity|eeo|"
+    r"diversity|life at|in the news|ready to|how to apply|data privacy|.*privacy (policy|notice)|.*ways of working|"
+    r"additional information|our commitment|working at|location)",
+    re.I,
+)
+EEO_TEXT = re.compile(r"equal opportunity|\beeo\b|without regard to|all qualified applicants|reasonable accommodation|"
+                      r"privacy (policy|notice)|personal data|we are committed to (building|creating) a diverse", re.I)
+ROLE_WORDS = re.compile(r"\b(you|your|looking for|seeking|join|this role|we'?re hiring|position|candidate)\b", re.I)
+NOISE_LINE = re.compile(r"^(#\S+|hybrid|remote|on-?site|full[- ]time|part[- ]time)$", re.I)
+
+
+def role_only(text):
+    """Drops the 'about us', benefits, values and legal parts of a job description, keeping the role and requirements."""
+    if not text:
+        return ""
+    text = text.replace("’", "'")
+    out, mode, saw_role = [], None, False  # mode: None before any known heading, then "keep" or "drop"
+    for line in text.splitlines():
+        s = line.strip().strip(":").strip()
+        if NOISE_LINE.match(s):
+            continue
+        heading = 0 < len(s) < 70 and not s.endswith(".") and not s.startswith("•")
+        if heading and ROLE_HEADING.match(s):
+            mode, saw_role = "keep", True
+        elif heading and OTHER_HEADING.match(s):
+            mode = "drop"
+            continue
+        if mode != "drop":
+            out.append((mode, line))
+
+    paras, current = [], []
+    for mode, line in out + [(None, "")]:
+        if line.strip():
+            current.append((mode, line))
+        elif current:
+            paras.append(current)
+            current = []
+    kept = []
+    for p in paras:
+        body = "\n".join(l for _, l in p)
+        if EEO_TEXT.search(body):
+            continue
+        # Before the first role heading, keep only paragraphs about the job, not about the company.
+        if saw_role and p[0][0] is None and not ROLE_WORDS.search(body):
+            continue
+        kept.append(body)
+    result = "\n\n".join(kept).strip()
+    if len(result) < 200 and len(text) > 400:  # didn't recognise the layout; just drop the legal text
+        result = "\n\n".join(p for p in re.split(r"\n\s*\n", text) if not EEO_TEXT.search(p)).strip()
+    return result
