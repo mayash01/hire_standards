@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import ats
 import jobs
+import mail
 import store
 from store import connect, json_field, session
 
@@ -40,8 +41,10 @@ ROOT = Path(__file__).resolve().parent
 HOSTED = os.environ.get("HOSTED") == "1"
 INVITE_CODE = os.environ.get("INVITE_CODE", "").strip()
 PORT = int(os.environ.get("PORT", 8000))
+# The app's own address, for links in emails. Render sets RENDER_EXTERNAL_URL by itself.
+APP_URL = (os.environ.get("APP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or f"http://localhost:{PORT}").rstrip("/")
 
-STATIC = {"index.html", "login.html", "admin.html", "styles.css", "api.js", "db.js", "app.js", "resumes.js", "jobs.js", "icon.png"}
+STATIC = {"index.html", "login.html", "admin.html", "reset.html", "styles.css", "api.js", "db.js", "app.js", "resumes.js", "jobs.js", "icon.png"}
 ENGINES = {"pdflatex", "xelatex", "lualatex"}
 TEX_DIRS = ["/Library/TeX/texbin", "/usr/local/texlive/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
 MAX_UPLOAD = 25 * 1024 * 1024
@@ -51,6 +54,8 @@ SESSION_COOKIE = "hs_session"
 SESSION_DAYS = 30
 MIN_PASSWORD = 8
 LOGIN_TRIES, LOGIN_WINDOW = 5, 15 * 60  # failed logins allowed per email, per window (seconds)
+RESET_MINUTES = 60  # how long a password reset link works
+RESET_TRIES, RESET_WINDOW = 3, 60 * 60  # reset emails per address, per window (seconds)
 REPEAT_WINDOW = 10 * 60 * 1000  # the same action again within this time (ms) isn't logged again (e.g. autosaves)
 
 
@@ -90,6 +95,7 @@ def init_sqlite():
               id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL DEFAULT '',
               password TEXT NOT NULL, created_at INTEGER);
             CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS activity (
               id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, at INTEGER NOT NULL, action TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS activity_user ON activity (user_id, id);
@@ -313,6 +319,7 @@ def compile_tex(source, engine):
 
 JOB_BOARD = jobs.JobBoard(connect)
 FAILED_LOGINS = {}  # email -> times of recent failed logins (kept in memory; a restart clears it)
+RESET_REQUESTS = {}  # email -> times of recent reset emails (same)
 
 
 # ---------- HTTP ----------
@@ -398,7 +405,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.redirect("/login" if url.path != "/login" else "/")
                 if url.path == "/admin" and not user["is_admin"]:
                     return self.redirect("/")
-            name = {"/": "index.html", "/login": "login.html", "/admin": "admin.html"}.get(url.path, url.path.lstrip("/"))
+            name = {"/": "index.html", "/login": "login.html", "/admin": "admin.html", "/reset": "reset.html"}.get(
+                url.path, url.path.lstrip("/"))
             if method != "GET" or name not in STATIC:
                 return self.send_json({"error": "Not found"}, 404)
             self.path = "/" + name
@@ -409,12 +417,14 @@ class Handler(SimpleHTTPRequestHandler):
         if any(not ID_RE.fullmatch(p) for p in parts[1:]):
             return self.send_json({"error": "Bad id"}, 400)
         if method == "GET" and parts == ["signup-info"]:  # also Render's health check, so no database needed
-            return self.send_json({"inviteRequired": bool(INVITE_CODE)})
+            return self.send_json({"inviteRequired": bool(INVITE_CODE), "resetByEmail": mail.ENABLED})
         conn = connect()
         try:
             with conn:  # commits on success, rolls back on error
-                if method == "POST" and parts in (["register"], ["login"]):
-                    return self.register(conn) if parts == ["register"] else self.login(conn)
+                public = {("POST", "register"): self.register, ("POST", "login"): self.login,
+                          ("POST", "forgot"): self.forgot, ("POST", "reset"): self.reset}
+                if len(parts) == 1 and (method, parts[0]) in public:
+                    return public[(method, parts[0])](conn)
                 self.user = self.current_user(conn)
                 if not self.user:
                     raise ApiError(401, "Please sign in")
@@ -489,6 +499,46 @@ class Handler(SimpleHTTPRequestHandler):
         token = new_session(conn, row["id"])
         self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie(token, SESSION_DAYS * 86400)})
 
+    def forgot(self, conn):
+        """Emails a one-time link for choosing a new password. Answers the same whether or not the account
+        exists, so the page can't be used to find out who has one."""
+        if not mail.ENABLED:
+            raise ApiError(503, "Resetting by email isn't set up. Ask whoever runs the app to reset your password.")
+        email = (self.read_json().get("email") or "").strip().lower()
+        if not EMAIL_RE.fullmatch(email):
+            raise ApiError(400, "Enter a valid email address")
+        now = time.time()
+        recent = [t for t in RESET_REQUESTS.get(email, []) if now - t < RESET_WINDOW]
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if row and len(recent) < RESET_TRIES:
+            RESET_REQUESTS[email] = recent + [now]
+            token = secrets.token_urlsafe(32)
+            conn.execute("DELETE FROM password_resets WHERE expires_at < ?", (int(now),))
+            conn.execute("INSERT INTO password_resets (token, user_id, expires_at) VALUES (?, ?, ?)",
+                         (token_hash(token), row["id"], int(now) + RESET_MINUTES * 60))
+            log_activity(conn, row["id"], "Asked for a password reset email")
+            mail.send_later(row["email"], row["name"], *mail.reset_email(row["name"], f"{APP_URL}/reset?token={token}", RESET_MINUTES))
+        self.send_json({"ok": True})
+
+    def reset(self, conn):
+        body = self.read_json()
+        password = body.get("password") or ""
+        row = conn.execute("SELECT user_id FROM password_resets WHERE token = ? AND expires_at > ?",
+                           (token_hash(body.get("token") or ""), int(time.time()))).fetchone()
+        if not row:
+            raise ApiError(400, "This link has expired or was already used. Ask for a new one on the sign-in page.")
+        if len(password) < MIN_PASSWORD:
+            raise ApiError(400, f"Choose a password of at least {MIN_PASSWORD} characters")
+        uid = row["user_id"]
+        conn.execute("UPDATE users SET password = ? WHERE id = ?", (hash_password(password), uid))
+        conn.execute("DELETE FROM password_resets WHERE user_id = ?", (uid,))  # this link and any other
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))  # signed out everywhere else
+        email = conn.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()["email"]
+        FAILED_LOGINS.pop(email, None)
+        log_activity(conn, uid, "Reset their password by email")
+        token = new_session(conn, uid)
+        self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie(token, SESSION_DAYS * 86400)})
+
     def logout(self, conn):
         cookie = re.search(rf"(?:^|;\s*){SESSION_COOKIE}=([\w-]+)", self.headers.get("Cookie", ""))
         conn.execute("DELETE FROM sessions WHERE token = ?", (token_hash(cookie.group(1)),))
@@ -502,6 +552,7 @@ class Handler(SimpleHTTPRequestHandler):
         password = "-".join(secrets.token_hex(2) for _ in range(3))
         conn.execute("UPDATE users SET password = ? WHERE id = ?", (hash_password(password), user_id))
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM password_resets WHERE user_id = ?", (user_id,))
         log_activity(conn, user_id, "Password was reset by the admin")
         self.send_json({"password": password})
 

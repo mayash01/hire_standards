@@ -29,6 +29,8 @@ Render's free web service has no lasting disk, so online all data, uploaded CVs 
 - **`DATABASE_URL`**: the Neon connection string (keep it secret: it contains the database password)
 - **`INVITE_CODE`**: the code friends need to sign up
 
+**Forgot password:** the sign-in page has a **Forgot password?** link that emails a one-time link, valid for 1 hour, through **Brevo** (free, 300 emails a day). It needs two more Render variables: **`BREVO_API_KEY`** and **`MAIL_FROM`** (a sender address verified in Brevo). Without them, the link tells people to ask the admin, who can use **Reset password** on the Admin page. Each address gets at most 3 reset emails an hour. Reset emails can land in spam.
+
 The free service sleeps after 15 minutes without visitors; the next visit takes about a minute to wake it.
 
 Sign up first, right after the first deploy: the first account becomes the admin. Every push to `main` on GitHub redeploys automatically. The online app has its own data, separate from the `data/` folder on the Mac.

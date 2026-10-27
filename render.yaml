@@ -12,3 +12,8 @@ services:
         sync: false  # Render asks for it when the Blueprint is created
       - key: INVITE_CODE
         sync: false
+      # Password reset emails (see mail.py): a Brevo API key and the sender address verified in Brevo.
+      - key: BREVO_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false

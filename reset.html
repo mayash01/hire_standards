@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fbf4f8">
+  <meta name="referrer" content="no-referrer">
+  <link rel="apple-touch-icon" href="icon.png">
+  <link rel="icon" href="icon.png">
+  <title>New password · Hire Standards</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="auth-page">
+  <main class="auth">
+    <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Hire Standards</span>
+    <div class="auth-card">
+      <h1>Choose a new password</h1>
+      <p class="sub">After this you're signed in, and signed out on every other device.</p>
+      <form id="resetForm" class="auth-form" novalidate>
+        <label class="field">
+          <span>New password</span>
+          <input name="password" type="password" autocomplete="new-password" required minlength="8">
+        </label>
+        <label class="field">
+          <span>New password again</span>
+          <input name="again" type="password" autocomplete="new-password" required minlength="8">
+        </label>
+        <p class="auth-error" id="resetError" role="alert" hidden></p>
+        <button class="btn primary" id="resetSubmit">Save new password</button>
+      </form>
+      <p class="auth-switch"><a class="link-btn" href="/login">Back to sign in</a></p>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const $ = (s) => document.querySelector(s);
+      const form = $('#resetForm');
+      const token = new URLSearchParams(location.search).get('token') || '';
+      history.replaceState(null, '', '/reset'); // keep the one-time link out of the history and address bar
+
+      function fail(message) {
+        $('#resetError').textContent = message;
+        $('#resetError').hidden = false;
+        $('#resetSubmit').disabled = false;
+      }
+
+      if (!token) fail('This page needs the link from the email. Ask for a new one on the sign-in page.');
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (form.password.value.length < 8) return fail('Choose a password of at least 8 characters');
+        if (form.password.value !== form.again.value) return fail("The two passwords don't match");
+        $('#resetSubmit').disabled = true;
+        try {
+          const res = await fetch('/api/reset', {
+            method: 'POST',
+            headers: { 'X-Tracker': '1', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token, password: form.password.value }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Something went wrong. Try again.');
+          location.replace('/');
+        } catch (err) {
+          fail(err.message === 'Failed to fetch' ? "Can't reach the server. Try again in a minute." : err.message);
+        }
+      });
+
+      form.password.focus();
+    })();
+  </script>
+</body>
+</html>

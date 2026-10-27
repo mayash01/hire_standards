@@ -702,3 +702,5 @@ a.btn.tailor { color: var(--accent); }
   .admin-user { flex-wrap: wrap; }
   .admin-user-when { width: 100%; display: flex; gap: 12px; text-align: left; padding-left: 56px; }
 }
+.label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.label-row .link-btn { font-size: 13px; font-weight: 560; }
