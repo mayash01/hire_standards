@@ -249,6 +249,10 @@ def fetch_details(job_id):
 
 # ---------- the board: refresh in the background ----------
 
+# Board jobs are shared by everyone; a job you saved yourself is only yours. Takes the user id as its parameter.
+VISIBLE = "(source != 'saved' OR user_id = ?)"
+
+
 class JobBoard:
     def __init__(self, connect):
         self.connect = connect
@@ -339,13 +343,13 @@ class JobBoard:
         finally:
             self.set_status(running=False, phase="")
 
-    def snapshot(self, conn):
+    def snapshot(self, conn, uid):
         meta = dict(conn.execute("SELECT key, value FROM meta WHERE key LIKE 'jobs_%'").fetchall())
         first = int(meta.get("jobs_first_refresh", 0))
         now = time.time() * 1000
         jobs = []
-        hearts = {r[0]: r[1] for r in conn.execute("SELECT job_id, added_at FROM hearts")}
-        for row in conn.execute("SELECT id, data, source, first_seen FROM jobs"):
+        hearts = {r[0]: r[1] for r in conn.execute("SELECT job_id, added_at FROM hearts WHERE user_id = ?", (uid,))}
+        for row in conn.execute(f"SELECT id, data, source, first_seen FROM jobs WHERE {VISIBLE}", (uid,)):
             j = json.loads(row["data"])
             j["firstSeen"] = row["first_seen"]
             j["heartedAt"] = hearts.get(row["id"])
@@ -362,8 +366,8 @@ class JobBoard:
         with self.lock:
             return dict(self.status, errors=list(self.status["errors"]))
 
-    def job_details(self, conn, job_id):
-        row = conn.execute("SELECT details FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    def job_details(self, conn, uid, job_id):
+        row = conn.execute(f"SELECT details FROM jobs WHERE id = ? AND {VISIBLE}", (job_id, uid)).fetchone()
         if row is None:
             return None
         if row["details"]:
@@ -373,7 +377,7 @@ class JobBoard:
             conn.execute("UPDATE jobs SET details = ? WHERE id = ?", (json.dumps(d), job_id))
         return {**d, "jobDesc": role_only(d.get("jobDesc", ""))}
 
-    def save_job(self, conn, body):
+    def save_job(self, conn, uid, body):
         """A job or hiring post you saved yourself (e.g. from LinkedIn)."""
         title = (body.get("title") or "").strip()[:200]
         description = (body.get("description") or "").strip()
@@ -394,8 +398,8 @@ class JobBoard:
             "senior": bool(SENIOR_TITLE.search(title)),
         }
         conn.execute(
-            "INSERT INTO jobs (id, source, data, details, first_seen, last_seen) VALUES (?, 'saved', ?, ?, ?, ?)",
-            (j["id"], json.dumps(j), json.dumps(details(body.get("companyDesc") or "", description)), now, now),
+            "INSERT INTO jobs (id, source, data, details, first_seen, last_seen, user_id) VALUES (?, 'saved', ?, ?, ?, ?, ?)",
+            (j["id"], json.dumps(j), json.dumps(details(body.get("companyDesc") or "", description)), now, now, uid),
         )
         return j
 
@@ -495,7 +499,7 @@ def trim_sentences(text, limit=700):
     return cut[: cut.rfind(". ") + 1] or cut + "…"
 
 
-def lookup_link(conn, url):
+def lookup_link(conn, uid, url):
     """Company name, title, company description and requirements for a job link, as far as they can be found."""
     out = {"company": "", "title": "", "companyDesc": "", "jobDesc": ""}
     parsed = urllib.parse.urlparse(url)
@@ -503,7 +507,7 @@ def lookup_link(conn, url):
 
     # 1. A job that's already on the board (including ones saved from LinkedIn).
     gh_jid = urllib.parse.parse_qs(parsed.query).get("gh_jid", [None])[0]
-    for row in conn.execute("SELECT id, data, details FROM jobs"):
+    for row in conn.execute(f"SELECT id, data, details FROM jobs WHERE {VISIBLE}", (uid,)):
         d = json.loads(row["data"])
         if d.get("url") == url or (gh_jid and row["id"].startswith("greenhouse_") and row["id"].endswith(f"_{gh_jid}")):
             det = json.loads(row["details"]) if row["details"] else {}
@@ -599,7 +603,7 @@ def read_linkedin_job(job_id):
     return out
 
 
-def read_job_link(conn, url):
+def read_job_link(conn, uid, url):
     """Everything we can fill in for the 'Add from link' dialog. `readable` is False when the page couldn't be read."""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host.endswith("linkedin.com"):
@@ -625,7 +629,7 @@ def read_job_link(conn, url):
             "readable": bool(text),
             "message": "" if text else "LinkedIn didn't show this post without signing in. Paste the post text below instead.",
         }
-    info = lookup_link(conn, url)
+    info = lookup_link(conn, uid, url)
     title = info["title"]
     if not title:
         try:

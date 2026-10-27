@@ -7,9 +7,11 @@ Serves the app on http://localhost:8000 and keeps everything in ./data:
   data/resume-pdfs/    the latest compiled PDF of each resume
 
 Open to this computer, and to your phone on the same Wi-Fi with the private phone link
-(see the Phone button in the app); any other device is turned away. Uses nothing but the Python standard library,
+(see the Phone button in the app); any other device is turned away. Each person signs in with their own account
+and only ever sees their own applications, CVs, resumes and saved jobs (the job board itself is shared). Uses nothing but the Python standard library,
 plus your TeX installation (pdflatex / xelatex / lualatex) for compiling resumes.
 """
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -37,11 +39,16 @@ PDF_DIR = DATA / "resume-pdfs"
 DB_PATH = DATA / "tracker.db"
 PORT = int(os.environ.get("PORT", 8000))
 
-STATIC = {"index.html", "styles.css", "api.js", "db.js", "app.js", "resumes.js", "jobs.js", "icon.png"}
+STATIC = {"index.html", "login.html", "styles.css", "api.js", "db.js", "app.js", "resumes.js", "jobs.js", "icon.png"}
 ENGINES = {"pdflatex", "xelatex", "lualatex"}
 TEX_DIRS = ["/Library/TeX/texbin", "/usr/local/texlive/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
 MAX_UPLOAD = 25 * 1024 * 1024
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,100}")
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+SESSION_COOKIE = "hs_session"
+SESSION_DAYS = 30
+MIN_PASSWORD = 8
+LOGIN_TRIES, LOGIN_WINDOW = 5, 15 * 60  # failed logins allowed per email, per window (seconds)
 
 
 # ---------- storage ----------
@@ -69,7 +76,11 @@ def init_db():
             CREATE TABLE IF NOT EXISTS jobs (
               id TEXT PRIMARY KEY, source TEXT NOT NULL, data TEXT NOT NULL, first_seen INTEGER, last_seen INTEGER);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE IF NOT EXISTS hearts (job_id TEXT PRIMARY KEY, added_at INTEGER);
+            CREATE TABLE IF NOT EXISTS hearts (user_id TEXT, job_id TEXT NOT NULL, added_at INTEGER, PRIMARY KEY (user_id, job_id));
+            CREATE TABLE IF NOT EXISTS users (
+              id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL DEFAULT '',
+              password TEXT NOT NULL, created_at INTEGER);
+            CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
             """
         )
         # The secret in the phone link. Other devices need it (as a cookie) to open the app.
@@ -80,11 +91,62 @@ def init_db():
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column.split()[0] not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        # Accounts: every row belongs to a user. Rows from before accounts existed have no owner (NULL)
+        # until the first account is created, which takes them over (see claim_unowned).
+        for table in ("apps", "cvs", "resumes", "jobs"):
+            if "user_id" not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT")
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {table}_user ON {table} (user_id)")
+        if "user_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(hearts)")}:
+            conn.execute("ALTER TABLE hearts RENAME TO hearts_old")
+            conn.execute("CREATE TABLE hearts (user_id TEXT, job_id TEXT NOT NULL, added_at INTEGER, PRIMARY KEY (user_id, job_id))")
+            conn.execute("INSERT INTO hearts (job_id, added_at) SELECT job_id, added_at FROM hearts_old")
+            conn.execute("DROP TABLE hearts_old")
 
 
 def phone_key():
     with connect() as conn:
         return conn.execute("SELECT value FROM meta WHERE key = 'phone_key'").fetchone()[0]
+
+
+# ---------- accounts ----------
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def check_password(password, stored):
+    salt = bytes.fromhex(stored.split("$")[0])
+    return hmac.compare_digest(hash_password(password, salt), stored)
+
+
+DUMMY_HASH = hash_password(secrets.token_hex(8))  # checked against for unknown emails, so they take as long as real ones
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()  # only the hash is stored, so a copied database can't sign anyone in
+
+
+def new_session(conn, user_id):
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+    conn.execute("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)",
+                 (token_hash(token), user_id, now + SESSION_DAYS * 86400))
+    return token
+
+
+def claim_unowned(conn, user_id):
+    """Data from before accounts existed goes to the first account."""
+    for table in ("apps", "cvs", "resumes", "hearts"):
+        conn.execute(f"UPDATE {table} SET user_id = ? WHERE user_id IS NULL", (user_id,))
+    conn.execute("UPDATE jobs SET user_id = ? WHERE source = 'saved' AND user_id IS NULL", (user_id,))
+
+
+def user_json(row):
+    return {"id": row["id"], "name": row["name"], "email": row["email"]}
 
 
 def lan_ip():
@@ -113,27 +175,27 @@ def resume_meta(row):
     }
 
 
-def save_cv(conn, name, ctype, data):
+def save_cv(conn, uid, name, ctype, data):
     """Store a CV file, reusing an identical one (same name and size) if it's already there."""
-    dupe = conn.execute("SELECT * FROM cvs WHERE name = ? AND size = ?", (name, len(data))).fetchone()
+    dupe = conn.execute("SELECT * FROM cvs WHERE name = ? AND size = ? AND user_id = ?", (name, len(data), uid)).fetchone()
     if dupe and (CV_DIR / dupe["file"]).exists():
         return cv_meta(dupe)
     cv_id = uuid.uuid4().hex
     filename = cv_id + Path(name).suffix.lower()[:10]
     (CV_DIR / filename).write_bytes(data)
     conn.execute(
-        "INSERT INTO cvs (id, name, type, size, added_at, file) VALUES (?, ?, ?, ?, ?, ?)",
-        (cv_id, name, ctype, len(data), now_ms(), filename),
+        "INSERT INTO cvs (id, name, type, size, added_at, file, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (cv_id, name, ctype, len(data), now_ms(), filename, uid),
     )
     return cv_meta(conn.execute("SELECT * FROM cvs WHERE id = ?", (cv_id,)).fetchone())
 
 
-def delete_cv_if_unused(conn, cv_id):
+def delete_cv_if_unused(conn, uid, cv_id):
     if not cv_id:
         return
-    if conn.execute("SELECT 1 FROM apps WHERE json_extract(data, '$.cvId') = ?", (cv_id,)).fetchone():
+    if conn.execute("SELECT 1 FROM apps WHERE json_extract(data, '$.cvId') = ? AND user_id = ?", (cv_id, uid)).fetchone():
         return
-    row = conn.execute("SELECT file FROM cvs WHERE id = ?", (cv_id,)).fetchone()
+    row = conn.execute("SELECT file FROM cvs WHERE id = ? AND user_id = ?", (cv_id, uid)).fetchone()
     if row:
         (CV_DIR / row["file"]).unlink(missing_ok=True)
         conn.execute("DELETE FROM cvs WHERE id = ?", (cv_id,))
@@ -204,6 +266,7 @@ def compile_tex(source, engine):
 
 
 JOB_BOARD = jobs.JobBoard(connect)
+FAILED_LOGINS = {}  # email -> times of recent failed logins (kept in memory; a restart clears it)
 
 
 # ---------- HTTP ----------
@@ -277,7 +340,13 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(body)
         if not url.path.startswith("/api/"):
-            name = "index.html" if url.path == "/" else url.path.lstrip("/")
+            # The app page needs an account; the sign-in page is for when you're signed out.
+            if url.path in ("/", "/login"):
+                with connect() as conn:
+                    signed_in = self.current_user(conn) is not None
+                if signed_in == (url.path == "/login"):
+                    return self.redirect("/login" if url.path == "/" else "/")
+            name = {"/": "index.html", "/login": "login.html"}.get(url.path, url.path.lstrip("/"))
             if method != "GET" or name not in STATIC:
                 return self.send_json({"error": "Not found"}, 404)
             self.path = "/" + name
@@ -290,6 +359,12 @@ class Handler(SimpleHTTPRequestHandler):
         conn = connect()
         try:
             with conn:  # commits on success, rolls back on error
+                if method == "POST" and parts in (["register"], ["login"]):
+                    return self.register(conn) if parts == ["register"] else self.login(conn)
+                self.user = self.current_user(conn)
+                if not self.user:
+                    raise ApiError(401, "Please sign in")
+                self.uid = self.user["id"]
                 self.route(conn, method, parts, parse_qs(url.query))
         except ApiError as e:
             self.send_json({"error": str(e)}, e.status)
@@ -298,20 +373,85 @@ class Handler(SimpleHTTPRequestHandler):
         finally:
             conn.close()
 
+    # ----- accounts -----
+
+    def current_user(self, conn):
+        cookie = re.search(rf"(?:^|;\s*){SESSION_COOKIE}=([\w-]+)", self.headers.get("Cookie", ""))
+        if not cookie:
+            return None
+        return conn.execute(
+            "SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id WHERE token = ? AND expires_at > ?",
+            (token_hash(cookie.group(1)), int(time.time())),
+        ).fetchone()
+
+    def session_cookie(self, token, max_age):
+        return f"{SESSION_COOKIE}={token}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax"
+
+    def register(self, conn):
+        body = self.read_json()
+        name = (body.get("name") or "").strip()[:100]
+        email = (body.get("email") or "").strip().lower()[:200]
+        password = body.get("password") or ""
+        if not name:
+            raise ApiError(400, "Enter your name")
+        if not EMAIL_RE.fullmatch(email):
+            raise ApiError(400, "Enter a valid email address")
+        if len(password) < MIN_PASSWORD:
+            raise ApiError(400, f"Choose a password of at least {MIN_PASSWORD} characters")
+        if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            raise ApiError(409, "There's already an account with this email. Sign in instead.")
+        first = not conn.execute("SELECT 1 FROM users").fetchone()
+        uid = uuid.uuid4().hex
+        conn.execute("INSERT INTO users (id, email, name, password, created_at) VALUES (?, ?, ?, ?, ?)",
+                     (uid, email, name, hash_password(password), now_ms()))
+        if first:
+            claim_unowned(conn, uid)
+        token = new_session(conn, uid)
+        self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie(token, SESSION_DAYS * 86400)})
+
+    def login(self, conn):
+        body = self.read_json()
+        email = (body.get("email") or "").strip().lower()
+        now = time.time()
+        recent = [t for t in FAILED_LOGINS.get(email, []) if now - t < LOGIN_WINDOW]
+        if len(recent) >= LOGIN_TRIES:
+            raise ApiError(429, "Too many wrong passwords. Wait 15 minutes and try again.")
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if not check_password(body.get("password") or "", row["password"] if row else DUMMY_HASH) or not row:
+            FAILED_LOGINS[email] = recent + [now]
+            raise ApiError(401, "Wrong email or password")
+        FAILED_LOGINS.pop(email, None)
+        token = new_session(conn, row["id"])
+        self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie(token, SESSION_DAYS * 86400)})
+
+    def logout(self, conn):
+        cookie = re.search(rf"(?:^|;\s*){SESSION_COOKIE}=([\w-]+)", self.headers.get("Cookie", ""))
+        conn.execute("DELETE FROM sessions WHERE token = ?", (token_hash(cookie.group(1)),))
+        self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie("", 0)})
+
+    def check_owner(self, conn, table, row_id):
+        """An id that's taken by someone else's row looks like it doesn't exist, so it can't be overwritten."""
+        row = conn.execute(f"SELECT user_id FROM {table} WHERE id = ?", (row_id,)).fetchone()
+        if row and row["user_id"] != self.uid:
+            raise ApiError(404, "Not found")
+
     def route(self, conn, method, parts, query):
+        uid = self.uid
         match (method, parts):
             case ("GET", ["state"]):
                 self.get_state(conn)
+            case ("POST", ["logout"]):
+                self.logout(conn)
             case ("GET", ["phone"]):
                 if not self.is_local():
                     raise ApiError(403, "The phone link is only shown on the Mac")
                 ip = lan_ip()
                 self.send_json({"url": f"http://{ip}:{PORT}/?key={phone_key()}" if ip else None})
             case ("PUT", ["jobs", job_id, "heart"]):
-                conn.execute("INSERT OR IGNORE INTO hearts (job_id, added_at) VALUES (?, ?)", (job_id, now_ms()))
+                conn.execute("INSERT OR IGNORE INTO hearts (user_id, job_id, added_at) VALUES (?, ?, ?)", (uid, job_id, now_ms()))
                 self.send_json({"ok": True})
             case ("DELETE", ["jobs", job_id, "heart"]):
-                conn.execute("DELETE FROM hearts WHERE job_id = ?", (job_id,))
+                conn.execute("DELETE FROM hearts WHERE job_id = ? AND user_id = ?", (job_id, uid))
                 self.send_json({"ok": True})
             case ("PUT", ["apps", app_id]):
                 self.put_app(conn, app_id)
@@ -326,8 +466,8 @@ class Handler(SimpleHTTPRequestHandler):
             case ("PUT", ["resumes", rid]):
                 self.put_resume(conn, rid)
             case ("DELETE", ["resumes", rid]):
-                conn.execute("DELETE FROM resumes WHERE id = ?", (rid,))
-                (PDF_DIR / f"{rid}.pdf").unlink(missing_ok=True)
+                if conn.execute("DELETE FROM resumes WHERE id = ? AND user_id = ?", (rid, uid)).rowcount:
+                    (PDF_DIR / f"{rid}.pdf").unlink(missing_ok=True)
                 self.send_json({"ok": True})
             case ("POST", ["resumes", rid, "compile"]):
                 self.compile_resume(conn, rid)
@@ -337,7 +477,7 @@ class Handler(SimpleHTTPRequestHandler):
             case ("POST", ["resumes", rid, "attach"]):
                 self.attach_resume(conn, rid)
             case ("GET", ["jobs"]):
-                self.send_json(JOB_BOARD.snapshot(conn))
+                self.send_json(JOB_BOARD.snapshot(conn, uid))
             case ("GET", ["jobs", "status"]):
                 self.send_json(JOB_BOARD.current_status())
             case ("POST", ["jobs", "refresh"]):
@@ -347,15 +487,15 @@ class Handler(SimpleHTTPRequestHandler):
                 body = self.read_json()
                 if not (body.get("title") or "").strip():
                     raise ApiError(400, "A job title is needed")
-                self.send_json(JOB_BOARD.save_job(conn, body))
+                self.send_json(JOB_BOARD.save_job(conn, uid, body))
             case ("DELETE", ["jobs", job_id]):
-                if not conn.execute("DELETE FROM jobs WHERE id = ? AND source = 'saved'", (job_id,)).rowcount:
+                if not conn.execute("DELETE FROM jobs WHERE id = ? AND source = 'saved' AND user_id = ?", (job_id, uid)).rowcount:
                     raise ApiError(404, "Only jobs you saved yourself can be removed")
                 conn.execute("DELETE FROM hearts WHERE job_id = ?", (job_id,))
                 self.send_json({"ok": True})
             case ("GET", ["jobs", job_id, "details"]):
                 try:
-                    found = JOB_BOARD.job_details(conn, job_id)
+                    found = JOB_BOARD.job_details(conn, uid, job_id)
                 except OSError as e:
                     raise ApiError(502, f"Couldn't reach the company's job page: {e}")
                 if found is None:
@@ -365,12 +505,12 @@ class Handler(SimpleHTTPRequestHandler):
                 url = (self.read_json().get("url") or "").strip()
                 if not re.match(r"https?://", url):
                     raise ApiError(400, "That doesn't look like a web link")
-                self.send_json(jobs.read_job_link(conn, url))
+                self.send_json(jobs.read_job_link(conn, uid, url))
             case ("POST", ["lookup"]):
                 url = (self.read_json().get("url") or "").strip()
                 if not re.match(r"https?://", url):
                     raise ApiError(400, "That doesn't look like a web link")
-                self.send_json(jobs.lookup_link(conn, url))
+                self.send_json(jobs.lookup_link(conn, uid, url))
             case ("POST", ["resumes", rid, "ats"]):
                 self.ats_check(conn, rid)
             case _:
@@ -379,32 +519,37 @@ class Handler(SimpleHTTPRequestHandler):
     # ----- applications & CVs -----
 
     def get_state(self, conn):
+        uid = (self.uid,)
         self.send_json({
-            "apps": [json.loads(r["data"]) for r in conn.execute("SELECT data FROM apps")],
-            "cvs": [cv_meta(r) for r in conn.execute("SELECT * FROM cvs")],
-            "resumes": [resume_meta(r) for r in conn.execute("SELECT * FROM resumes")],
+            "user": user_json(self.user),
+            "apps": [json.loads(r["data"]) for r in conn.execute("SELECT data FROM apps WHERE user_id = ?", uid)],
+            "cvs": [cv_meta(r) for r in conn.execute("SELECT * FROM cvs WHERE user_id = ?", uid)],
+            "resumes": [resume_meta(r) for r in conn.execute("SELECT * FROM resumes WHERE user_id = ?", uid)],
         })
 
     def put_app(self, conn, app_id):
+        self.check_owner(conn, "apps", app_id)
         app = self.read_json()
         app["id"] = app_id
         prev = conn.execute("SELECT json_extract(data, '$.cvId') AS cv FROM apps WHERE id = ?", (app_id,)).fetchone()
         conn.execute(
-            "INSERT INTO apps (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-            (app_id, json.dumps(app)),
+            "INSERT INTO apps (id, data, user_id) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            (app_id, json.dumps(app), self.uid),
         )
         if prev and prev["cv"] != app.get("cvId"):
-            delete_cv_if_unused(conn, prev["cv"])
+            delete_cv_if_unused(conn, self.uid, prev["cv"])
         if app.get("link"):  # a resume tailored from the job board now belongs to this application
-            conn.execute("UPDATE resumes SET app_id = ? WHERE job_url = ? AND app_id IS NULL", (app_id, app["link"]))
+            conn.execute("UPDATE resumes SET app_id = ? WHERE job_url = ? AND app_id IS NULL AND user_id = ?",
+                         (app_id, app["link"], self.uid))
         self.send_json(app)
 
     def delete_app(self, conn, app_id):
-        prev = conn.execute("SELECT json_extract(data, '$.cvId') AS cv FROM apps WHERE id = ?", (app_id,)).fetchone()
-        conn.execute("DELETE FROM apps WHERE id = ?", (app_id,))
-        conn.execute("UPDATE resumes SET app_id = NULL WHERE app_id = ?", (app_id,))
+        prev = conn.execute("SELECT json_extract(data, '$.cvId') AS cv FROM apps WHERE id = ? AND user_id = ?",
+                            (app_id, self.uid)).fetchone()
         if prev:
-            delete_cv_if_unused(conn, prev["cv"])
+            conn.execute("DELETE FROM apps WHERE id = ?", (app_id,))
+            conn.execute("UPDATE resumes SET app_id = NULL WHERE app_id = ? AND user_id = ?", (app_id, self.uid))
+            delete_cv_if_unused(conn, self.uid, prev["cv"])
         self.send_json({"ok": True})
 
     def post_cv(self, conn):
@@ -412,10 +557,10 @@ class Handler(SimpleHTTPRequestHandler):
         data = self.read_body()
         if not data:
             raise ApiError(400, "Empty file")
-        self.send_json(save_cv(conn, name, self.headers.get("Content-Type", "application/octet-stream"), data))
+        self.send_json(save_cv(conn, self.uid, name, self.headers.get("Content-Type", "application/octet-stream"), data))
 
     def get_cv(self, conn, cv_id, download):
-        row = conn.execute("SELECT * FROM cvs WHERE id = ?", (cv_id,)).fetchone()
+        row = conn.execute("SELECT * FROM cvs WHERE id = ? AND user_id = ?", (cv_id, self.uid)).fetchone()
         if not row:
             raise ApiError(404, "CV not found")
         self.send_file(CV_DIR / row["file"], row["type"] or "application/octet-stream", row["name"], download)
@@ -423,7 +568,7 @@ class Handler(SimpleHTTPRequestHandler):
     # ----- resumes -----
 
     def resume_row(self, conn, rid):
-        row = conn.execute("SELECT * FROM resumes WHERE id = ?", (rid,)).fetchone()
+        row = conn.execute("SELECT * FROM resumes WHERE id = ? AND user_id = ?", (rid, self.uid)).fetchone()
         if not row:
             raise ApiError(404, "Resume not found")
         return row
@@ -441,6 +586,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_json(ats.analyze(row["source"], row["engine"], requirements, job_title, pdf.read_bytes() if pdf.exists() else None))
 
     def put_resume(self, conn, rid):
+        self.check_owner(conn, "resumes", rid)
         body = self.read_json()
         row = conn.execute("SELECT * FROM resumes WHERE id = ?", (rid,)).fetchone()
         cur = dict(row) if row else {"name": "Untitled resume", "app_id": None, "engine": "pdflatex", "source": "", "compiled_at": None}
@@ -448,11 +594,11 @@ class Handler(SimpleHTTPRequestHandler):
         if engine not in ENGINES:
             raise ApiError(400, "Unknown LaTeX engine")
         conn.execute(
-            """INSERT INTO resumes (id, name, app_id, engine, source, updated_at, compiled_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO resumes (id, name, app_id, engine, source, updated_at, compiled_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET name = excluded.name, app_id = excluded.app_id, engine = excluded.engine,
                source = excluded.source, updated_at = excluded.updated_at""",
             (rid, (body.get("name") or cur["name"]).strip()[:200], body.get("appId", cur["app_id"]), engine,
-             body.get("source", cur["source"]), now_ms(), cur["compiled_at"]),
+             body.get("source", cur["source"]), now_ms(), cur["compiled_at"], self.uid),
         )
         for key, column in (("requirements", "requirements"), ("jobTitle", "job_title"), ("jobUrl", "job_url"), ("jobCompany", "job_company")):
             if key in body:
@@ -471,20 +617,20 @@ class Handler(SimpleHTTPRequestHandler):
         """Save the compiled PDF as the CV sent with an application (a snapshot: later edits don't change it)."""
         row = self.resume_row(conn, rid)
         app_id = self.read_json().get("appId")
-        app_row = conn.execute("SELECT data FROM apps WHERE id = ?", (app_id,)).fetchone()
+        app_row = conn.execute("SELECT data FROM apps WHERE id = ? AND user_id = ?", (app_id, self.uid)).fetchone()
         pdf = PDF_DIR / f"{rid}.pdf"
         if not app_row:
             raise ApiError(404, "Application not found")
         if not pdf.exists():
             raise ApiError(400, "Compile the resume first")
-        cv = save_cv(conn, safe_filename(row["name"]) + ".pdf", "application/pdf", pdf.read_bytes())
+        cv = save_cv(conn, self.uid, safe_filename(row["name"]) + ".pdf", "application/pdf", pdf.read_bytes())
         app = json.loads(app_row["data"])
         prev = app.get("cvId")
         app["cvId"] = cv["id"]
         app["updatedAt"] = now_ms()
         conn.execute("UPDATE apps SET data = ? WHERE id = ?", (json.dumps(app), app_id))
         if prev != cv["id"]:
-            delete_cv_if_unused(conn, prev)
+            delete_cv_if_unused(conn, self.uid, prev)
         self.send_json({"cv": cv, "app": app})
 
     # ----- plumbing -----
@@ -504,13 +650,21 @@ class Handler(SimpleHTTPRequestHandler):
             raise ApiError(400, "Expected an object")
         return data
 
-    def send_json(self, obj, status=200):
+    def send_json(self, obj, status=200, headers=None):
         data = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
+
+    def redirect(self, location):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def send_file(self, path, ctype, filename, download=False):
         if not path.exists():

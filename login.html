@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fbf4f8">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Hire Standards">
+  <link rel="apple-touch-icon" href="icon.png">
+  <link rel="icon" href="icon.png">
+  <title>Sign in · Hire Standards</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="auth-page">
+  <main class="auth">
+    <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Hire Standards</span>
+    <div class="auth-card">
+      <h1 id="authTitle">Welcome back</h1>
+      <p class="sub" id="authSub">Sign in to see your applications and resumes.</p>
+      <form id="authForm" class="auth-form" novalidate>
+        <label class="field" id="nameField" hidden>
+          <span>Your name</span>
+          <input name="name" autocomplete="name" maxlength="100">
+        </label>
+        <label class="field">
+          <span>Email</span>
+          <input name="email" type="email" autocomplete="email" required>
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input name="password" type="password" autocomplete="current-password" required minlength="8">
+        </label>
+        <p class="auth-error" id="authError" role="alert" hidden></p>
+        <button class="btn primary" id="authSubmit">Sign in</button>
+      </form>
+      <p class="auth-switch"><span id="switchText">New here?</span> <button type="button" class="link-btn" id="switchBtn">Create an account</button></p>
+    </div>
+    <p class="hint">Your applications, CVs and resumes are private to your account. The job board is shared.</p>
+  </main>
+
+  <script>
+    (() => {
+      const $ = (s) => document.querySelector(s);
+      const form = $('#authForm');
+      let registering = location.hash === '#register';
+
+      function show() {
+        $('#authTitle').textContent = registering ? 'Create your account' : 'Welcome back';
+        $('#authSub').textContent = registering
+          ? 'Keep track of every job you apply to, in one place.'
+          : 'Sign in to see your applications and resumes.';
+        $('#nameField').hidden = !registering;
+        form.password.autocomplete = registering ? 'new-password' : 'current-password';
+        $('#authSubmit').textContent = registering ? 'Create account' : 'Sign in';
+        $('#switchText').textContent = registering ? 'Already have an account?' : 'New here?';
+        $('#switchBtn').textContent = registering ? 'Sign in' : 'Create an account';
+        $('#authError').hidden = true;
+        (registering ? form.name : form.email).focus();
+      }
+
+      $('#switchBtn').addEventListener('click', () => {
+        registering = !registering;
+        history.replaceState(null, '', registering ? '#register' : location.pathname);
+        show();
+      });
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = $('#authSubmit');
+        const body = { email: form.email.value, password: form.password.value };
+        if (registering) body.name = form.name.value;
+        btn.disabled = true;
+        try {
+          const res = await fetch(registering ? '/api/register' : '/api/login', {
+            method: 'POST',
+            headers: { 'X-Tracker': '1', 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Something went wrong. Try again.');
+          location.replace('/');
+        } catch (err) {
+          $('#authError').textContent = err.message === 'Failed to fetch'
+            ? "Can't reach the server. Is the app running?"
+            : err.message;
+          $('#authError').hidden = false;
+          btn.disabled = false;
+        }
+      });
+
+      show();
+    })();
+  </script>
+</body>
+</html>

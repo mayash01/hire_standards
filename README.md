@@ -7,6 +7,12 @@ A personal app for keeping track of every job you've applied to: the company, th
 Double-click **`start.command`** (or run `python3 server.py`), then open <http://localhost:8000>.
 Keep the Terminal window open while you use the app.
 
+## Accounts
+
+The first time you open the app, click **Create an account**. Everyone who uses the app signs in with their own email and password. Applications, CVs, resumes, saved jobs and hearts are private to each account. The job board itself is shared.
+
+The **first account created** takes over any data that was saved before accounts existed. Passwords are stored scrambled (scrypt), never as plain text. After 5 wrong passwords, that email is locked out for 15 minutes. You stay signed in for 30 days on each device; **Sign out** is at the top right.
+
 ## On your phone
 
 Click **Phone** at the top of the app (on the Mac) and scan the QR code with your phone. Your phone has to be on the **same Wi-Fi** as the Mac, and the Mac has to be awake with the app running. To keep it like an app, add it to your home screen (Safari: Share → Add to Home Screen).

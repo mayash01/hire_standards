@@ -12,6 +12,7 @@ const App = (() => {
     list: $('#list'), stats: $('#stats'), filters: $('#filters'), search: $('#search'),
     formDialog: $('#formDialog'), form: $('#appForm'), formTitle: $('#formTitle'), statusRadios: $('#statusRadios'),
     cvFile: $('#cvFile'), drop: $('#drop'), cvPicked: $('#cvPicked'), cvExisting: $('#cvExisting'), cvExistingField: $('#cvExistingField'),
+    accountBtn: $('#accountBtn'), accountAvatar: $('#accountAvatar'),
     phoneBtn: $('#phoneBtn'), phoneDialog: $('#phoneDialog'), phoneQr: $('#phoneQr'), phoneLink: $('#phoneLink'), phoneCopy: $('#phoneCopy'),
     detailDialog: $('#detailDialog'), detail: $('#detail'), toast: $('#toast'),
   };
@@ -80,6 +81,7 @@ const App = (() => {
     state.apps = s.apps;
     state.cvs = new Map(s.cvs.map((c) => [c.id, c]));
     state.resumes = s.resumes;
+    showAccount(s.user);
     render();
     Resumes.renderList();
     Jobs.render();
@@ -571,7 +573,19 @@ const App = (() => {
     }
   }
 
+  // ---------- account ----------
+  function showAccount(user) {
+    els.accountAvatar.textContent = initial(user.name || user.email);
+    els.accountAvatar.style.setProperty('--hue', hue(user.email));
+    els.accountBtn.title = `Signed in as ${user.name} (${user.email})`;
+    els.accountBtn.hidden = false;
+  }
+
   async function boot() {
+    els.accountBtn.addEventListener('click', async () => {
+      await API.logout();
+      location.replace('/login');
+    });
     els.phoneBtn.addEventListener('click', openPhone);
     els.phoneCopy.addEventListener('click', async () => {
       await navigator.clipboard.writeText(els.phoneLink.value);

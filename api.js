@@ -9,6 +9,10 @@ const API = (() => {
       opts.headers['Content-Type'] = 'application/json';
     }
     const res = await fetch('/api/' + path, opts);
+    if (res.status === 401) {
+      location.replace('/login'); // signed out, or the session ran out
+      return new Promise(() => {});
+    }
     const data = res.headers.get('Content-Type')?.includes('json') ? await res.json() : null;
     if (!res.ok) throw new Error(data?.error || `${res.status} ${res.statusText}`);
     return data;
@@ -16,6 +20,7 @@ const API = (() => {
 
   const API = {
     state: () => req('GET', 'state'),
+    logout: () => req('POST', 'logout'),
 
     putApp: (app) => req('PUT', `apps/${app.id}`, app),
     delApp: (id) => req('DELETE', `apps/${id}`),

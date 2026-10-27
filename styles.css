@@ -646,3 +646,18 @@ a.btn.tailor { color: var(--accent); }
   .job-actions .btn { flex: 1 1 auto; }
   .job-title strong { flex: 1 1 calc(100% - 40px); }
 }
+
+/* ---------- accounts ---------- */
+.auth { max-width: 400px; margin: 0 auto; padding: 64px 16px 48px; display: grid; gap: 24px; }
+.auth > .brand { justify-self: center; font-size: 18px; }
+.auth > .hint { text-align: center; }
+.auth-card { display: grid; gap: 4px; padding: 28px 24px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.auth-card h1 { font-size: 26px; }
+.auth-form { display: grid; gap: 14px; margin-top: 20px; }
+.auth-form .btn { width: 100%; margin-top: 4px; }
+.auth-error { margin: 0; color: var(--danger); font-size: 14px; }
+.auth-switch { margin: 16px 0 0; color: var(--muted); font-size: 14px; text-align: center; }
+.link-btn { padding: 0; border: 0; background: none; color: var(--accent); font-weight: 600; cursor: pointer; }
+.link-btn:hover { text-decoration: underline; }
+.account-btn { order: 1; }
+.account-btn .avatar { width: 22px; height: 22px; font-size: 11px; border-radius: 7px; }
