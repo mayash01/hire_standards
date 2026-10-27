@@ -15,6 +15,7 @@ Online (HOSTED=1, see Dockerfile): there's no Mac or Wi-Fi to check, so accounts
 the Postgres database at DATABASE_URL (see store.py), and if INVITE_CODE is set, signing up needs it.
 """
 import hashlib
+import io
 import hmac
 import ipaddress
 import json
@@ -121,6 +122,8 @@ def init_sqlite():
             conn.execute("CREATE TABLE hearts (user_id TEXT, job_id TEXT NOT NULL, added_at INTEGER, PRIMARY KEY (user_id, job_id))")
             conn.execute("INSERT INTO hearts (job_id, added_at) SELECT job_id, added_at FROM hearts_old")
             conn.execute("DROP TABLE hearts_old")
+        if "url" not in {r["name"] for r in conn.execute("PRAGMA table_info(companies)")}:
+            conn.execute("ALTER TABLE companies ADD COLUMN url TEXT")
         for column in ("is_admin INTEGER NOT NULL DEFAULT 0", "last_seen INTEGER"):
             if column.split()[0] not in {r["name"] for r in conn.execute("PRAGMA table_info(users)")}:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {column}")
@@ -422,24 +425,31 @@ class Handler(SimpleHTTPRequestHandler):
         if method == "GET" and parts == ["signup-info"]:  # also Render's health check, so no database needed
             return self.send_json({"inviteRequired": bool(INVITE_CODE), "resetByEmail": mail.ENABLED})
         conn = connect()
+        # The answer is held back until the changes are saved, so the page's next request always sees them.
+        out, self.wfile = self.wfile, io.BytesIO()
         try:
             with conn:  # commits on success, rolls back on error
                 public = {("POST", "register"): self.register, ("POST", "login"): self.login,
                           ("POST", "forgot"): self.forgot, ("POST", "reset"): self.reset}
                 if len(parts) == 1 and (method, parts[0]) in public:
-                    return public[(method, parts[0])](conn)
-                self.user = self.current_user(conn)
-                if not self.user:
-                    raise ApiError(401, "Please sign in")
-                self.uid = self.user["id"]
-                if now_ms() - (self.user["last_seen"] or 0) > 60_000:
-                    conn.execute("UPDATE users SET last_seen = ? WHERE id = ?", (now_ms(), self.uid))
-                self.route(conn, method, parts, parse_qs(url.query))
+                    public[(method, parts[0])](conn)
+                else:
+                    self.user = self.current_user(conn)
+                    if not self.user:
+                        raise ApiError(401, "Please sign in")
+                    self.uid = self.user["id"]
+                    if now_ms() - (self.user["last_seen"] or 0) > 60_000:
+                        conn.execute("UPDATE users SET last_seen = ? WHERE id = ?", (now_ms(), self.uid))
+                    self.route(conn, method, parts, parse_qs(url.query))
+            out.write(self.wfile.getvalue())
         except ApiError as e:
+            self.wfile = out
             self.send_json({"error": str(e)}, e.status)
         except Exception as e:  # keep the server alive, tell the page what happened
+            self.wfile = out
             self.send_json({"error": f"Server error: {e}"}, 500)
         finally:
+            self.wfile = out
             conn.close()
 
     # ----- accounts -----

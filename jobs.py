@@ -6,6 +6,7 @@ The companies live in job-sources.json; add one with its ATS ("greenhouse", "lev
 Also here: jobs you save yourself from LinkedIn (via the "Save to Applied" bookmark),
 and looking up a job link to fill in an application.
 """
+import hashlib
 import html
 import json
 import re
@@ -299,13 +300,140 @@ def probe(name):
     return best
 
 
-def add_company(conn, ats, slug, company, origin):
-    """Puts a company on the board (if it isn't already). origin: discovered, link or manual."""
+def add_company(conn, ats, slug, company, origin, url=None):
+    """Puts a company on the board (if it isn't already). origin: discovered, link or manual.
+    url: the careers page, for companies that list jobs on their own website (ats "site")."""
     if any(s["ats"] == ats and s["slug"].lower() == slug.lower() for s in json.loads(SOURCES_FILE.read_text())):
         return False
     return bool(conn.execute(
-        "INSERT INTO companies (ats, slug, company, origin, added_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-        (ats, slug, company[:200], origin, int(time.time() * 1000))).rowcount)
+        "INSERT INTO companies (ats, slug, company, origin, added_at, url) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        (ats, slug, company[:200], origin, int(time.time() * 1000), url)).rowcount)
+
+
+# ---------- companies' own careers pages ----------
+# For companies that list jobs on their own website instead of a job site. Job pages usually describe the job
+# in schema.org's JobPosting format (what Google Jobs reads); when they don't, the page's heading and text are used.
+
+JOB_PATH = re.compile(r"/(jobs?|careers?|positions?|openings?|vacanc(y|ies)|roles?)/[^/?#]+", re.I)
+MAX_SITE_JOBS = 40
+
+
+def short_id(text):
+    return hashlib.sha1(text.encode()).hexdigest()[:12]
+
+
+def json_ld_postings(page):
+    """The JobPosting objects in a page's JSON-LD, wherever they sit (alone, in a list, in an @graph)."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+        elif isinstance(node, dict):
+            kind = node.get("@type")
+            if kind == "JobPosting" or (isinstance(kind, list) and "JobPosting" in kind):
+                found.append(node)
+            for key in ("@graph", "mainEntity", "itemListElement", "item"):
+                walk(node.get(key))
+
+    for block in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
+        try:
+            walk(json.loads(html.unescape(block.strip())))
+        except ValueError:
+            continue
+    return found
+
+
+def posting_location(p):
+    places = p.get("jobLocation") or []
+    parts = []
+    for place in places if isinstance(places, list) else [places]:
+        address = place.get("address") if isinstance(place, dict) else None
+        if isinstance(address, dict):
+            for key in ("addressLocality", "addressRegion", "addressCountry"):
+                value = address.get(key)
+                value = value.get("name") if isinstance(value, dict) else value
+                if value:
+                    parts.append("Israel" if str(value).upper() in ("IL", "ISR") else str(value))
+        elif isinstance(address, str):
+            parts.append(address)
+    if p.get("jobLocationType") == "TELECOMMUTE":
+        parts.append("Remote")
+    pieces = [x.strip() for part in parts for x in part.split(",") if x.strip()]
+    return ", ".join(dict.fromkeys(pieces))  # "Tel Aviv, Israel" + "IL" -> "Tel Aviv, Israel", not "…, Israel, Israel"
+
+
+def page_text(page):
+    main = re.search(r"<(main|article)\b.*?</\1>", page, re.S | re.I)
+    body = main.group(0) if main else page
+    body = re.sub(r"<(script|style|nav|header|footer|form)\b.*?</\1>", " ", body, flags=re.S | re.I)
+    return html_to_text(body)
+
+
+def read_site(url):
+    """Every job a company's own careers page links to: dicts with title, location, url, postedAt, description."""
+    page = fetch_html(url)
+    base = urllib.parse.urlparse(url)
+    links = []
+    for href in re.findall(r'href="([^"#]+)"', page):
+        link = urllib.parse.urljoin(url, html.unescape(href))
+        parsed = urllib.parse.urlparse(link)
+        if parsed.netloc == base.netloc and parsed.path.rstrip("/") != base.path.rstrip("/") and JOB_PATH.search(parsed.path):
+            links.append(link.split("?")[0])
+    links = list(dict.fromkeys(links))[:MAX_SITE_JOBS]
+    jobs, titles = [], set()
+    for link in links:
+        try:
+            job_page = fetch_html(link)
+        except Exception:
+            continue
+        p = (json_ld_postings(job_page) or [{}])[0]
+        title = html.unescape(p.get("title") or "")
+        if not title:
+            h1 = re.search(r"<h1[^>]*>(.*?)</h1>", job_page, re.S)
+            title = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", h1.group(1))).split()) if h1 else ""
+        if not title:
+            continue
+        text = page_text(job_page)
+        description = html_to_text(html.unescape(p.get("description") or ""))
+        if len(description) < 200:  # often just a one-line summary; the page itself has the details
+            description = text
+        where = posting_location(p) or ("Israel" if ISRAEL.search(text[:3000]) else "")
+        titles.add(title.lower())
+        jobs.append({"title": title, "location": where, "url": link, "postedAt": iso_ms(p.get("datePosted")),
+                     "description": description})
+    # Postings the careers page describes but doesn't link to.
+    for p in json_ld_postings(page):
+        title = html.unescape(p.get("title") or "")
+        if title and title.lower() not in titles:
+            jobs.append({"title": title, "location": posting_location(p), "url": url, "postedAt": iso_ms(p.get("datePosted")),
+                         "description": html_to_text(html.unescape(p.get("description") or ""))})
+    return jobs
+
+
+def site_company(url, page=None):
+    page = page if page is not None else fetch_html(url)
+    org = next((p.get("hiringOrganization") for p in json_ld_postings(page) if isinstance(p.get("hiringOrganization"), dict)), None)
+    name = (org or {}).get("name") or re.search(r'property="og:site_name"\s+content="([^"]+)"', page)
+    if hasattr(name, "group"):
+        name = html.unescape(name.group(1))
+    host = urllib.parse.urlparse(url).netloc.removeprefix("www.")
+    return name or host.split(".")[0].title()
+
+
+def fetch_site(src):
+    out = []
+    for j in read_site(src["url"]):
+        if not ISRAEL.search(j["location"]):
+            continue
+        item = job(src, short_id(j["url"] + j["title"]), j["title"], j["location"], j["url"], "", j["postedAt"])
+        item["_details"] = details(job_desc=j["description"])
+        out.append(item)
+    return out
+
+
+FEEDS = {**FETCHERS, "linkedin": fetch_linkedin, "site": fetch_site}  # everything a refresh reads
 
 
 # Links to a company's whole job list on a job site, including the "embed" scripts companies put on their own
@@ -347,8 +475,7 @@ def add_company_from_link(conn, url):
         except Exception as e:
             raise ValueError(f"Couldn't open that page ({e}). Try the link to the company's jobs page.")
     if not found:
-        raise ValueError("Couldn't find the company's job list on that page. The board can read companies that use "
-                         "Greenhouse, Lever, Ashby or SmartRecruiters. Try the link to one of their job posts.")
+        return add_site(conn, url)
     ats, slug = found
     try:
         israel = len(FETCHERS[ats]({"company": slug, "ats": ats, "slug": slug}))
@@ -358,6 +485,21 @@ def add_company_from_link(conn, url):
     company = board_name(ats, slug)
     added = add_company(conn, ats, slug, company, "manual")
     return {"company": company, "site": ATS_NAMES[ats], "israelJobs": israel, "added": added}
+
+
+def add_site(conn, url):
+    """A company that lists jobs on its own careers page."""
+    try:
+        listed = read_site(url)
+    except Exception as e:
+        raise ValueError(f"Couldn't open that page ({e}).")
+    if not listed:
+        raise ValueError("Couldn't find any jobs on that page. If the company's jobs are on another site (like "
+                         "Greenhouse or Comeet), paste that link, or the link to one of its job posts.")
+    company = site_company(url)
+    israel = sum(1 for j in listed if ISRAEL.search(j["location"]))
+    added = add_company(conn, "site", short_id(url), company, "manual", url=url)
+    return {"company": company, "site": "their own website", "israelJobs": israel, "added": added}
 
 
 def fetch_details(job_id):
@@ -402,7 +544,7 @@ class JobBoard:
         sources = json.loads(SOURCES_FILE.read_text())
         own = conn or self.connect()
         try:
-            sources += [dict(r) for r in own.execute("SELECT company, ats, slug FROM companies ORDER BY added_at")]
+            sources += [dict(r) for r in own.execute("SELECT company, ats, slug, url, origin FROM companies ORDER BY added_at")]
         finally:
             if not conn:
                 own.close()
@@ -461,7 +603,7 @@ class JobBoard:
 
         def read_feed(src):
             try:
-                results[f"{src['ats']}_{src['slug']}"] = (fetch_linkedin if src is LINKEDIN else FETCHERS[src["ats"]])(src)
+                results[f"{src['ats']}_{src['slug']}"] = FEEDS[src["ats"]](src)
             except Exception as e:
                 with self.lock:
                     self.status["errors"].append(f"{src['company']}: {e}")
@@ -483,9 +625,12 @@ class JobBoard:
                 on_sites = {same_job_key(j) for source, found in results.items() if source != "linkedin_search" for j in found}
                 results["linkedin_search"] = [j for j in results["linkedin_search"] if same_job_key(j) not in on_sites]
 
-            # Keep recent jobs in our fields, and read the description of any we haven't seen before.
+            # Keep recent jobs in our fields, and read the description of any we haven't seen before. A company someone
+            # added by hand shows all its open roles, however long ago they were posted.
+            added_by_hand = {f"{s['ats']}_{s['slug']}" for s in sources if s.get("origin") == "manual"}
             for source, jobs in results.items():
-                results[source] = [j for j in jobs if j["fields"] and (j["postedAt"] or started) >= cutoff]
+                results[source] = [j for j in jobs if j["fields"] and
+                                   (source in added_by_hand or (j["postedAt"] or started) >= cutoff)]
             conn = self.connect()
             cached = {r["id"]: json.loads(r["details"]) for r in conn.execute("SELECT id, details FROM jobs WHERE details IS NOT NULL")}
             conn.close()

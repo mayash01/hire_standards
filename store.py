@@ -190,7 +190,9 @@ CREATE TABLE IF NOT EXISTS users (
   created_at BIGINT, is_admin INTEGER NOT NULL DEFAULT 0, last_seen BIGINT);
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS companies (
-  ats TEXT NOT NULL, slug TEXT NOT NULL, company TEXT NOT NULL, origin TEXT, added_at BIGINT, PRIMARY KEY (ats, slug));
+  ats TEXT NOT NULL, slug TEXT NOT NULL, company TEXT NOT NULL, origin TEXT, added_at BIGINT, url TEXT,
+  PRIMARY KEY (ats, slug));
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS url TEXT;
 CREATE TABLE IF NOT EXISTS company_checks (name TEXT PRIMARY KEY, checked_at BIGINT, found TEXT);
 CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS activity (
