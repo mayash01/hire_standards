@@ -273,8 +273,12 @@ def fetch_linkedin(src):
 
 
 def same_job_key(j):
-    company = re.sub(r"\b(ltd|inc|llc|technologies|israel)\b|\.(com|io|ai)\b|[^a-z0-9]", "", j["company"].lower())
-    return company, re.sub(r"[^a-z0-9]", "", j["title"].lower())
+    company = re.sub(r"\b(ltd|inc|llc|technologies|israel)\b|\.(com|io|ai)\b|[^a-z0-9]", "", (j.get("company") or "").lower())
+    return company, re.sub(r"[^a-z0-9]", "", (j.get("title") or "").lower())
+
+
+def job_key(j):
+    return "|".join(same_job_key(j))
 
 
 # ---------- finding more companies ----------
@@ -666,6 +670,9 @@ class JobBoard:
                 current = [f"{s['ats']}_{s['slug']}" for s in sources] + ["saved", "linkedin_search"]
                 conn.execute(f"DELETE FROM jobs WHERE source NOT IN ({','.join('?' * len(current))})", current)
                 conn.execute("DELETE FROM hearts WHERE job_id NOT IN (SELECT id FROM jobs)")  # jobs that closed
+                # Hidden jobs are remembered even while they're off the board (a LinkedIn search can drop a job
+                # and find it again), but not forever.
+                conn.execute("DELETE FROM hidden_jobs WHERE hidden_at < ?", (started - 180 * 86400000,))
                 conn.execute("INSERT INTO meta (key, value) VALUES ('jobs_first_refresh', ?) ON CONFLICT DO NOTHING", (str(started),))
                 conn.execute("INSERT INTO meta (key, value) VALUES ('jobs_refreshed', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                              (str(int(time.time() * 1000)),))
@@ -682,10 +689,15 @@ class JobBoard:
         now = time.time() * 1000
         jobs = []
         hearts = {r[0]: r[1] for r in conn.execute("SELECT job_id, added_at FROM hearts WHERE user_id = ?", (uid,))}
+        hidden_rows = conn.execute("SELECT job_id, job_key, hidden_at FROM hidden_jobs WHERE user_id = ?", (uid,)).fetchall()
+        hidden_ids = {r["job_id"]: r["hidden_at"] for r in hidden_rows}
+        hidden_keys = {r["job_key"]: r["hidden_at"] for r in hidden_rows if r["job_key"]}
         for row in conn.execute(f"SELECT id, data, source, first_seen FROM jobs WHERE {VISIBLE}", (uid,)):
             j = json.loads(row["data"])
             j["firstSeen"] = row["first_seen"]
             j["heartedAt"] = hearts.get(row["id"])
+            # Hidden as not relevant: this job, or the same role from another source (LinkedIn vs the company's site).
+            j["hiddenAt"] = hidden_ids.get(row["id"]) or hidden_keys.get(job_key(j))
             j["isNew"] = row["source"] != "saved" and row["first_seen"] > first and now - row["first_seen"] < 3 * 86400000
             jobs.append(j)
         return {
@@ -709,6 +721,15 @@ class JobBoard:
             d = fetch_details(job_id)
             conn.execute("UPDATE jobs SET details = ? WHERE id = ?", (json.dumps(d), job_id))
         return {**d, "jobDesc": role_only(d.get("jobDesc", ""))}
+
+    def hide(self, conn, uid, job_id):
+        """Hides a job from this person's board for good (until they bring it back)."""
+        row = conn.execute(f"SELECT data FROM jobs WHERE id = ? AND {VISIBLE}", (job_id, uid)).fetchone()
+        if not row:
+            return False
+        conn.execute("""INSERT INTO hidden_jobs (user_id, job_id, job_key, hidden_at) VALUES (?, ?, ?, ?)
+                        ON CONFLICT DO NOTHING""", (uid, job_id, job_key(json.loads(row["data"])), int(time.time() * 1000)))
+        return True
 
     def save_job(self, conn, uid, body):
         """A job or hiring post you saved yourself (e.g. from LinkedIn)."""

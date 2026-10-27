@@ -49,6 +49,7 @@ const API = (() => {
     readLink: (url) => req('POST', 'jobs/read-link', { url }),
     phone: () => req('GET', 'phone'),
     heart: (id, on) => req(on ? 'PUT' : 'DELETE', `jobs/${id}/heart`),
+    hide: (id, on) => req(on ? 'PUT' : 'DELETE', `jobs/${id}/hide`),
     atsCheck: (id, body) => req('POST', `resumes/${id}/ats`, body),
 
     // The first version kept data in the browser (IndexedDB). Move anything found there

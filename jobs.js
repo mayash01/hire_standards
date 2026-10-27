@@ -107,11 +107,12 @@ const Jobs = (() => {
     const since = Date.now() - board.posted * 864e5;
     return board.jobs
       .filter((j) => !isApplied(j)) // jobs you've added to your applications leave the board
+      .filter((j) => (board.source === 'hidden') === !!j.hiddenAt) // jobs marked "not relevant" only show in Hidden
       .filter((j) => !board.hearted || j.heartedAt)
-      .filter((j) => board.source === 'all' || (board.source === 'saved') === !!j.saved)
+      .filter((j) => ['all', 'hidden'].includes(board.source) || (board.source === 'saved') === !!j.saved)
       .filter((j) => !q || [j.title, j.company, j.department, j.location].some((v) => (v || '').toLowerCase().includes(q)))
-      .filter((j) => board.hearted || (j.postedAt || 0) >= since)
-      .filter((j) => board.hearted || experienceOk(j));
+      .filter((j) => board.hearted || board.source === 'hidden' || (j.postedAt || 0) >= since)
+      .filter((j) => board.hearted || board.source === 'hidden' || experienceOk(j));
   }
 
   // ---------- rendering ----------
@@ -163,7 +164,7 @@ const Jobs = (() => {
       .filter((j) => board.field === 'All' || j.fields.includes(board.field))
       .sort((a, b) => board.hearted ? b.heartedAt - a.heartedAt : (b.postedAt || 0) - (a.postedAt || 0));
 
-    els.heartsCount.textContent = board.jobs.filter((j) => j.heartedAt && !isApplied(j)).length;
+    els.heartsCount.textContent = board.jobs.filter((j) => j.heartedAt && !j.hiddenAt && !isApplied(j)).length;
     els.hearts.classList.toggle('active', board.hearted);
     els.hearts.setAttribute('aria-pressed', board.hearted);
 
@@ -174,7 +175,9 @@ const Jobs = (() => {
       return;
     }
     if (!jobs.length) {
-      els.list.innerHTML = board.hearted && !base.length
+      els.list.innerHTML = board.source === 'hidden' && !base.length
+        ? `<div class="empty small"><p>No hidden jobs. Click <b>Not relevant</b> on a job to hide it from your board.</p></div>`
+        : board.hearted && !base.length
         ? `<div class="empty small"><p>No jobs saved for later yet. Tap the heart on a job to keep it here until you apply.</p></div>`
         : `<div class="empty small"><p>No jobs match these filters.</p></div>`;
       return;
@@ -229,6 +232,9 @@ const Jobs = (() => {
             ? `<a class="btn sm tailor" href="#/resumes/${esc(tailored.id)}">Open tailored resume</a>`
             : `<button class="btn sm tailor" data-tailor="${esc(j.id)}" title="Makes a copy of your resume for this job, with its requirements ready in the ATS check">Tailor my resume</button>`}
           <button class="btn sm ghost" data-add="${esc(j.id)}" title="Adds this job to your applications, with its description">Add to my applications</button>
+          ${j.hiddenAt
+            ? `<button class="btn sm ghost" data-unhide="${esc(j.id)}">Show on my board again</button>`
+            : `<button class="btn sm ghost" data-hide="${esc(j.id)}" title="Hides this job from your board, also after refreshing">Not relevant</button>`}
           ${j.saved ? `<button class="btn sm ghost danger" data-remove="${esc(j.id)}">Remove</button>` : ''}
         </div>
       </article>`;
@@ -291,6 +297,22 @@ const Jobs = (() => {
       if (on) toast('Saved for later ♥');
     } catch (err) {
       j.heartedAt = on ? null : Date.now();
+      render();
+      toast(`Couldn't save that: ${err.message}`, 'error');
+    }
+  }
+
+  async function setHidden(id, on) {
+    const j = board.jobs.find((x) => x.id === id);
+    if (!j) return;
+    const before = j.hiddenAt;
+    j.hiddenAt = on ? Date.now() : null; // take it off the list right away; put it back if saving fails
+    render();
+    try {
+      await API.hide(id, on);
+      toast(on ? "Hidden. It won't come back when the board refreshes" : 'Back on your board');
+    } catch (err) {
+      j.hiddenAt = before;
       render();
       toast(`Couldn't save that: ${err.message}`, 'error');
     }
@@ -414,6 +436,8 @@ const Jobs = (() => {
       if (add) return addToApplications(add.dataset.add, add);
       const tailor = e.target.closest('[data-tailor]');
       if (tailor) return tailorResume(tailor.dataset.tailor, tailor);
+      const hide = e.target.closest('[data-hide], [data-unhide]');
+      if (hide) return setHidden(hide.dataset.hide || hide.dataset.unhide, !!hide.dataset.hide);
       const remove = e.target.closest('[data-remove]');
       if (remove) return removeSaved(remove.dataset.remove, remove);
       if (e.target.closest('[data-more]')) {

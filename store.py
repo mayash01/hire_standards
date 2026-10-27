@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS companies (
   ats TEXT NOT NULL, slug TEXT NOT NULL, company TEXT NOT NULL, origin TEXT, added_at BIGINT, url TEXT,
   PRIMARY KEY (ats, slug));
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS url TEXT;
+CREATE TABLE IF NOT EXISTS hidden_jobs (user_id TEXT NOT NULL, job_id TEXT NOT NULL, job_key TEXT, hidden_at BIGINT, PRIMARY KEY (user_id, job_id));
 CREATE TABLE IF NOT EXISTS company_checks (name TEXT PRIMARY KEY, checked_at BIGINT, found TEXT);
 CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS activity (

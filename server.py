@@ -98,6 +98,7 @@ def init_sqlite():
             CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS companies (
               ats TEXT NOT NULL, slug TEXT NOT NULL, company TEXT NOT NULL, origin TEXT, added_at INTEGER, PRIMARY KEY (ats, slug));
+            CREATE TABLE IF NOT EXISTS hidden_jobs (user_id TEXT NOT NULL, job_id TEXT NOT NULL, job_key TEXT, hidden_at INTEGER, PRIMARY KEY (user_id, job_id));
             CREATE TABLE IF NOT EXISTS company_checks (name TEXT PRIMARY KEY, checked_at INTEGER, found TEXT);
             CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS activity (
@@ -602,6 +603,14 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": True})
             case ("DELETE", ["jobs", job_id, "heart"]):
                 conn.execute("DELETE FROM hearts WHERE job_id = ? AND user_id = ?", (job_id, uid))
+                self.send_json({"ok": True})
+            case ("PUT", ["jobs", job_id, "hide"]):
+                if not JOB_BOARD.hide(conn, uid, job_id):
+                    raise ApiError(404, "Job not found")
+                log_activity(conn, uid, "Hid a job as not relevant")
+                self.send_json({"ok": True})
+            case ("DELETE", ["jobs", job_id, "hide"]):
+                conn.execute("DELETE FROM hidden_jobs WHERE user_id = ? AND job_id = ?", (uid, job_id))
                 self.send_json({"ok": True})
             case ("PUT", ["apps", app_id]):
                 self.put_app(conn, app_id)
