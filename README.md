@@ -19,14 +19,14 @@ The first account is the admin and sees an **Admin** button at the top of the ap
 
 Only the kind of action is recorded, never what people wrote or uploaded. Other accounts can't open the admin page.
 
-## Online (Railway)
+## Online (Render)
 
 The `Dockerfile` builds the online version, with LaTeX included. Online, there's no Mac or Wi-Fi lock: accounts are the only way in. People need the **invite code** to sign up. Cookies are https-only, and resumes can't read files outside their own folder. lualatex is switched off online (use pdflatex or xelatex). If someone forgets their password, the admin page has **Reset password**.
 
-Railway settings:
-- **Volume** mounted at `/data`. Without it, all data is wiped on every deploy.
-- **Variable** `INVITE_CODE`: the code friends need to sign up.
-- **Networking → Generate Domain** for the web address.
+On Render, `render.yaml` sets everything up (**New → Blueprint**, then pick this repo):
+- a **Starter** web service, the cheapest plan with a permanent disk (the free plan wipes data on every restart)
+- a 1 GB **disk** at `/data`
+- the **`INVITE_CODE`** variable, which Render asks you to fill in
 
 Sign up first, right after the first deploy: the first account becomes the admin. Every push to `main` on GitHub redeploys automatically. The online app has its own data, separate from the `data/` folder on the Mac.
 

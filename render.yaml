@@ -1,0 +1,16 @@
+# Render setup (New → Blueprint reads this). Starter is the cheapest plan that keeps a disk;
+# on the free plan all data would be wiped on every restart.
+services:
+  - type: web
+    name: hire-standards
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    healthCheckPath: /api/signup-info
+    disk:
+      name: data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: INVITE_CODE
+        sync: false  # Render asks for it when the Blueprint is created
