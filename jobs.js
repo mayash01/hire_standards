@@ -10,9 +10,11 @@ const Jobs = (() => {
   const PAGE = 50;
 
   const els = {
-    sub: $('#jobsSub'), refresh: $('#jobsRefresh'), addCompany: $('#jobsAddCompany'), search: $('#jobsSearch'), posted: $('#jobsPosted'), years: $('#jobsYears'),
+    sub: $('#jobsSub'), refresh: $('#jobsRefresh'), companiesBtn: $('#jobsCompanies'), search: $('#jobsSearch'), posted: $('#jobsPosted'), years: $('#jobsYears'),
     source: $('#jobsSource'), hearts: $('#jobsHearts'), heartsCount: $('#jobsHeartsCount'), fields: $('#jobsFields'), list: $('#jobsList'),
     addLinkForm: $('#addLinkForm'), addLinkInput: $('#addLinkInput'), liJobs: $('#liJobs'), liPosts: $('#liPosts'), indeed: $('#indeedJobs'),
+    companies: $('#companiesDialog'), companiesTitle: $('#companiesTitle'), companiesList: $('#companiesList'),
+    companiesSearch: $('#companiesSearch'), addCompanyForm: $('#addCompanyForm'), addCompanyInput: $('#addCompanyInput'),
     capture: $('#captureDialog'), captureForm: $('#captureForm'), captureHint: $('#captureHint'),
   };
   const board = {
@@ -40,20 +42,102 @@ const Jobs = (() => {
     render();
   }
 
+  // ---------- companies ----------
+  const ORIGINS = { starter: 'Built in', discovered: 'Found automatically', link: 'From a job link you pasted', manual: 'Added by you' };
+  let companies = [];
+
+  async function openCompanies() {
+    els.companiesSearch.value = '';
+    els.companiesList.innerHTML = `<div class="empty small"><p>Loading…</p></div>`;
+    els.companies.showModal();
+    await loadCompanies();
+  }
+
+  async function loadCompanies() {
+    try {
+      companies = (await API.companies()).companies;
+    } catch (err) {
+      toast(`Couldn't load the companies: ${err.message}`, 'error');
+    }
+    renderCompanies();
+  }
+
+  function renderCompanies() {
+    const q = els.companiesSearch.value.trim().toLowerCase();
+    const shown = companies.filter((c) => !q || c.company.toLowerCase().includes(q) || c.site.toLowerCase().includes(q));
+    els.companiesTitle.textContent = `Companies on the board (${companies.length})`;
+    els.companiesList.innerHTML = shown.length
+      ? shown
+          .map((c) => {
+            const i = companies.indexOf(c);
+            const roles = `${c.jobs} role${c.jobs === 1 ? '' : 's'}`;
+            return `<div class="company-row" style="--hue:${hue(c.company)}">
+              <span class="avatar">${esc(initial(c.company))}</span>
+              <span class="company-main"><b dir="auto">${esc(c.company)}</b><small>${esc(c.site)} · ${ORIGINS[c.origin] || c.origin}</small></span>
+              ${c.jobs ? `<button class="btn sm ghost" data-show="${i}" title="Show this company's roles on the board">${roles}</button>` : `<span class="company-none">No roles</span>`}
+              ${safeUrl(c.url) ? `<a class="icon-btn" href="${esc(c.url)}" target="_blank" rel="noopener" title="Open their jobs page" aria-label="Open their jobs page">↗</a>` : ''}
+              ${state.user?.isAdmin ? `<button class="btn sm ghost danger" data-remove="${i}">Remove</button>` : ''}
+            </div>`;
+          })
+          .join('')
+      : `<div class="empty small"><p>${companies.length ? 'No company matches that.' : 'No companies yet.'}</p></div>`;
+  }
+
   // A company that isn't on the board yet: a link to its careers page or to one of its job posts.
-  async function addCompany() {
-    const url = prompt("Paste a link to the company's careers page or one of its job posts:")?.trim();
-    if (!url) return;
-    els.addCompany.disabled = true;
+  async function addCompany(e) {
+    e.preventDefault();
+    const url = els.addCompanyInput.value.trim();
+    const submit = els.addCompanyForm.querySelector('[type="submit"]');
+    submit.disabled = true;
+    submit.textContent = 'Adding…';
     try {
       const r = await API.addCompany(url);
       const roles = r.israelJobs ? `${r.israelJobs} open role${r.israelJobs > 1 ? 's' : ''} in Israel` : 'no open roles in Israel right now';
       toast(r.added ? `Added ${r.company} (${r.site}): ${roles}` : `${r.company} is already on the board`);
+      els.addCompanyInput.value = '';
       if (r.added && r.israelJobs) await refreshNow();
+      await loadCompanies();
     } catch (err) {
       toast(err.message, 'error');
     } finally {
-      els.addCompany.disabled = false;
+      submit.disabled = false;
+      submit.textContent = 'Add company';
+    }
+  }
+
+  async function onCompanyClick(e) {
+    const show = e.target.closest('[data-show]');
+    if (show) {
+      // All of the company's roles, whenever they were posted and whatever experience they ask for.
+      const c = companies[show.dataset.show];
+      Object.assign(board, { query: c.company, posted: 100000, maxYears: 99, source: 'all', hearted: false, field: 'All', limit: PAGE });
+      Object.assign(els.search, { value: c.company });
+      els.posted.value = '100000';
+      els.years.value = '99';
+      els.source.value = 'all';
+      els.companies.close();
+      return render();
+    }
+    const btn = e.target.closest('[data-remove]');
+    if (!btn) return;
+    const c = companies[btn.dataset.remove];
+    if (!btn.dataset.armed) {
+      btn.dataset.armed = '1';
+      btn.textContent = 'Click to confirm';
+      return setTimeout(() => {
+        if (btn.isConnected) {
+          delete btn.dataset.armed;
+          btn.textContent = 'Remove';
+        }
+      }, 3000);
+    }
+    try {
+      await API.removeCompany(c.ats, c.slug);
+      toast(`Removed ${c.company} from the board`);
+      await Promise.all([loadCompanies(), load()]);
+      render();
+    } catch (err) {
+      toast(`Couldn't remove it: ${err.message}`, 'error');
     }
   }
 
@@ -404,7 +488,10 @@ const Jobs = (() => {
 
   function wire() {
     els.refresh.addEventListener('click', refreshNow);
-    els.addCompany.addEventListener('click', addCompany);
+    els.companiesBtn.addEventListener('click', openCompanies);
+    els.addCompanyForm.addEventListener('submit', addCompany);
+    els.companiesSearch.addEventListener('input', renderCompanies);
+    els.companiesList.addEventListener('click', onCompanyClick);
     els.search.addEventListener('input', () => {
       board.query = els.search.value;
       board.limit = PAGE;

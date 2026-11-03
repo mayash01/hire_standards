@@ -53,6 +53,12 @@ Everything is in the **`data/`** folder next to this file:
 
 Any browser on this Mac, and your phone, see the same data. Clearing browser data doesn't touch it. To back it up or move it to another computer, copy the `data/` folder.
 
+## Applications
+
+Each application has **Comments** for anything you want to remember (who you talked to, next steps, how it went). They show under the job title in the list, and you can type them straight into the box at the top of an application; they save when you click away. Search looks through them too.
+
+When an application is **Rejected**, choose whether it was **before** or **after an interview** (below the status, or in Edit). Moving an application from Interviewing to Rejected marks it as after an interview by itself.
+
 ## Tailoring a resume
 
 1. In **Resumes**, create your main resume from the starter template, or paste in your LaTeX from Overleaf.
@@ -72,13 +78,14 @@ Use the **XeLaTeX** or **LuaLaTeX** engine for templates that need system fonts 
 
 ## Job board
 
-Roles in Israel in R&D, Data, Product, Business, Sales and Engineering, **posted in the last 30 days**, pulled from the public job feeds behind companies' career sites (Greenhouse, Lever, Ashby, SmartRecruiters) and from LinkedIn's public job search. It refreshes automatically when the list is more than 6 hours old, or whenever you click **Refresh**.
+Roles in Israel in R&D, Data, Product, Business, Sales and Engineering, **posted in the last 30 days**, pulled from the public job feeds behind companies' career sites (Greenhouse, Lever, Ashby, SmartRecruiters, Workday) and from LinkedIn's public job search. It refreshes automatically when the list is more than 6 hours old, or whenever you click **Refresh**.
 
 Where the companies come from:
 - `job-sources.json`: the starting list.
 - **Found automatically.** `company-candidates.json` lists a few hundred more Israeli tech companies. On a refresh, the board checks whether each one posts Israel roles on one of those job sites, and adds the ones that do. A company that isn't found is checked again after 30 days. The first refresh with new candidates takes about 3 minutes. Many big Israeli companies use their own careers sites or Comeet, which can't be found this way; LinkedIn covers those.
-- **Learned from links.** When anyone adds a job from a Greenhouse, Lever, Ashby or SmartRecruiters link, that company joins the board.
-- **Add company.** Paste a company's careers page or one of its job posts. The app finds its job list and adds the company. A company that lists jobs on its own website (not a job site) works too: the app follows the job links on its careers page and reads each job page, using the standard job information pages publish for Google Jobs when it's there. Companies added by hand show all their open roles, not only the last 30 days. Comeet isn't supported yet: its job lists load after the page opens, without the company's id in the page.
+- **Learned from links.** When anyone adds a job from a Greenhouse, Lever, Ashby, SmartRecruiters or Workday link, that company joins the board.
+- **Companies.** The **Companies** button on the job board lists every company the board reads, with its job site, how it got there and how many of its roles are showing. Click the roles count to see all of that company's roles (any date, any experience). The admin also sees **Remove**, which takes a company and its jobs off the board (for everyone, since the board is shared) until someone adds it again.
+- **Add company** (in the Companies window). Paste a company's careers page or one of its job posts. The app finds its job list and adds the company. A company that lists jobs on its own website (not a job site) works too: the app follows the job links on its careers page and reads each job page, using the standard job information pages publish for Google Jobs when it's there. Companies added by hand show all their open roles, not only the last 30 days. Big companies often use **Workday** (`<company>.wd5.myworkdayjobs.com`): their careers pages usually load the jobs in the browser, so paste the link to one of their job posts instead, which names the Workday site. Comeet isn't supported yet: its job lists load after the page opens, without the company's id in the page.
 
 **LinkedIn** jobs come from 12 searches of LinkedIn's public job search, signed out, with pauses between requests. Their descriptions are read only when you open one, so their years of experience are unknown until then. A role that's also on the company's own job site shows once, from the company. If LinkedIn refuses (too many requests, which happens more from servers), the board keeps the LinkedIn jobs from the last refresh. This uses LinkedIn's site in a way its terms don't allow, so it may stop working at any time.
 

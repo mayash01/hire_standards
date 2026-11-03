@@ -645,6 +645,15 @@ class Handler(SimpleHTTPRequestHandler):
                 JOB_BOARD.start_refresh()
                 log_activity(conn, uid, "Refreshed the job board")
                 self.send_json(JOB_BOARD.current_status())
+            case ("GET", ["jobs", "companies"]):
+                self.send_json({"companies": JOB_BOARD.company_list(conn)})
+            case ("POST", ["jobs", "companies", "remove"]):
+                if not self.user["is_admin"]:  # the board is shared, so only the admin takes companies off it
+                    raise ApiError(404, "Not found")
+                body = self.read_json()
+                jobs.remove_company(conn, str(body.get("ats") or ""), str(body.get("slug") or ""))
+                log_activity(conn, uid, "Removed a company from the job board")
+                self.send_json({"ok": True})
             case ("POST", ["jobs", "companies"]):
                 url = (self.read_json().get("url") or "").strip()
                 if not re.match(r"https?://", url):

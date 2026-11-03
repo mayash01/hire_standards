@@ -151,6 +151,7 @@ h1 { margin: 0; font-size: 32px; line-height: 1.1; letter-spacing: -0.025em; fon
 .card-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .card-head strong { font-weight: 620; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-role { color: var(--text); opacity: 0.82; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-notes { color: var(--muted); font-size: 13.5px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
 .card-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; color: var(--faint); font-size: 13px; }
 .card-meta b { font-weight: 520; color: var(--muted); }
 .meta-cv { display: inline-flex; align-items: center; gap: 4px; }
@@ -213,6 +214,7 @@ dialog::backdrop { background: rgba(20, 18, 12, 0.32); backdrop-filter: blur(3px
 
 /* segmented status control (form + drawer) */
 .segmented { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 4px; background: var(--surface-2); border-radius: 11px; }
+.segmented.two { grid-template-columns: 1fr 1fr; }
 .seg {
   position: relative; display: grid; place-items: center; height: 32px; border-radius: 8px; border: 0;
   background: transparent; color: var(--muted); font-size: 13px; font-weight: 560; cursor: pointer;
@@ -259,6 +261,8 @@ dialog::backdrop { background: rgba(20, 18, 12, 0.32); backdrop-filter: blur(3px
 .d-head h2 { margin: 0; font-size: 21px; letter-spacing: -0.02em; line-height: 1.2; }
 .d-head p { margin: 2px 0 0; color: var(--muted); }
 .d-head .icon-btn { align-self: flex-start; }
+.d-notes textarea { min-height: 60px; }
+.d-reject { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -8px; }
 .d-facts { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
 .d-facts > div { display: grid; gap: 2px; padding: 12px 14px; min-width: 0; }
 .d-facts > div + div { border-inline-start: 1px solid var(--border); }
@@ -557,6 +561,16 @@ body.is-editing { overflow: hidden; }
 .ats-tips li.p2::marker { color: var(--interviewing); }
 
 
+.companies-body { display: grid; gap: 12px; padding-bottom: 20px; }
+.company-list { display: grid; gap: 2px; }
+.company-row { display: flex; align-items: center; gap: 12px; padding: 8px 4px; border-bottom: 1px solid var(--border); }
+.company-row .avatar { width: 32px; height: 32px; font-size: 13px; border-radius: 9px; }
+.company-main { display: grid; flex: 1; min-width: 0; }
+.company-main b { font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.company-main small { color: var(--faint); font-size: 12.5px; }
+.company-none { color: var(--faint); font-size: 13px; white-space: nowrap; }
+.company-row .icon-btn { text-decoration: none; }
+@media (max-width: 640px) { .company-row { flex-wrap: wrap; } .company-main { flex-basis: calc(100% - 44px); } }
 .add-link {
   display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 12px; border-radius: 11px;
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--faint);

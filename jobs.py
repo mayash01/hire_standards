@@ -44,7 +44,7 @@ TITLE_RULES = {
     "Product": r"\bproduct (manager|owner|lead|director|designer|analyst|operations|marketing|management)|head of product|VP,? product|chief product|\bUX\b|\bUI\b|\bPM\b",
     "Business": r"business|operations|financ|accountant|controller|FP&A|marketing|partnership|strategy|customer success|growth|revenue|procurement|payroll",
     "Sales": r"sales|account executive|business development rep|\b[SB]DR\b|pre-?sales|solutions? (engineer|consultant|architect)|account manager|channel|partner manager",
-    "Engineering": r"engineer|developer|devops|\bSRE\b|\bQA\b|architect|programmer|firmware|hardware|back[\s-]?end|front[\s-]?end|full[\s-]?stack|tech(nical)? lead",
+    "Engineering": r"engineer|developer|devops|\bSRE\b|\bQA\b|architect|programmer|firmware|hardware|back[\s-]?end|front[\s-]?end|full[\s-]?stack|tech(nical)? lead|\bsoftware\b|test automation|automation (engineer|developer|team)|software testing",
 }
 DEPT_RULES = {
     "R&D": r"R&D|research|engineering|development|software|algorithm|technology|\bCTO\b",
@@ -307,11 +307,28 @@ def probe(name):
 def add_company(conn, ats, slug, company, origin, url=None):
     """Puts a company on the board (if it isn't already). origin: discovered, link or manual.
     url: the careers page, for companies that list jobs on their own website (ats "site")."""
+    # A company you removed from the board comes back only when you add it again yourself.
     if any(s["ats"] == ats and s["slug"].lower() == slug.lower() for s in json.loads(SOURCES_FILE.read_text())):
-        return False
+        return origin == "manual" and bool(conn.execute(
+            "DELETE FROM companies WHERE ats = ? AND slug = ? AND origin = 'removed'", (ats, slug)).rowcount)
     return bool(conn.execute(
-        "INSERT INTO companies (ats, slug, company, origin, added_at, url) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        """INSERT INTO companies (ats, slug, company, origin, added_at, url) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (ats, slug) DO UPDATE SET origin = excluded.origin, added_at = excluded.added_at,
+           company = excluded.company, url = excluded.url
+           WHERE companies.origin = 'removed' AND excluded.origin = 'manual'""",
         (ats, slug, company[:200], origin, int(time.time() * 1000), url)).rowcount)
+
+
+def remove_company(conn, ats, slug):
+    """Takes a company off the board, with its jobs. It's remembered as removed, so it isn't found again."""
+    conn.execute("""INSERT INTO companies (ats, slug, company, origin, added_at) VALUES (?, ?, '', 'removed', ?)
+                    ON CONFLICT (ats, slug) DO UPDATE SET origin = 'removed'""", (ats, slug, int(time.time() * 1000)))
+    conn.execute("DELETE FROM jobs WHERE source = ?", (f"{ats}_{slug}",))
+    conn.execute("DELETE FROM hearts WHERE job_id NOT IN (SELECT id FROM jobs)")
+
+
+BOARD_PAGES = {"greenhouse": "https://job-boards.greenhouse.io/{}", "lever": "https://jobs.lever.co/{}",
+               "ashby": "https://jobs.ashbyhq.com/{}", "smartrecruiters": "https://jobs.smartrecruiters.com/{}"}
 
 
 # ---------- companies' own careers pages ----------
@@ -437,7 +454,75 @@ def fetch_site(src):
     return out
 
 
-FEEDS = {**FETCHERS, "linkedin": fetch_linkedin, "site": fetch_site}  # everything a refresh reads
+# ---------- Workday ----------
+# Big companies (Edwards, Intel, Nvidia, Medtronic…) list their jobs on Workday, at
+# <tenant>.wd<N>.myworkdayjobs.com/<site>. Those pages read the jobs from a public JSON API under /wday/cxs/,
+# which is what's used here. A Workday company's "url" in the companies table is that API's address.
+
+WORKDAY_LINK = re.compile(r"([\w-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([\w-]+)")
+WORKDAY_PAGE = 20  # the most Workday returns per request
+WORKDAY_MAX = 200
+POSTED_ON = re.compile(r"(\d+)(\+?) days? ago|(today)|(yesterday)", re.I)
+
+
+def find_workday(text):
+    """The Workday API address for the first Workday job-site link in a link or page, or None."""
+    for tenant, wd, site in WORKDAY_LINK.findall(text):
+        if site.lower() not in ("wday", "job", "jobs"):
+            return f"https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}"
+    return None
+
+
+def workday_page_url(api, path=""):
+    """The public page for a Workday API address (the company's job list, or one job with its path)."""
+    base, rest = api.split("/wday/cxs/")
+    return f"{base}/{rest.split('/')[1]}{path}"
+
+
+def workday_posted(text):
+    """ "Posted 9 Days Ago" -> ms; "30+ Days Ago" counts as 31 days."""
+    m = POSTED_ON.search(text or "")
+    if not m:
+        return None
+    days = 0 if m.group(3) else 1 if m.group(4) else int(m.group(1)) + (1 if m.group(2) else 0)
+    return int(time.time() * 1000) - days * 86400000
+
+
+def fetch_workday(src):
+    api, out, offset, total = src["url"], [], 0, None
+    while True:
+        body = json.dumps({"appliedFacets": {}, "limit": WORKDAY_PAGE, "offset": offset, "searchText": "Israel"}).encode()
+        req = urllib.request.Request(api + "/jobs", data=body, method="POST", headers={
+            "User-Agent": USER_AGENT, "Accept": "application/json", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=25) as res:
+            data = json.load(res)
+        total = total if total is not None else data.get("total", 0)  # only the first page says
+        postings = data.get("jobPostings") or []
+        for j in postings:
+            path = j.get("externalPath") or ""
+            # The search also matches jobs that only mention Israel; the path starts with the job's main location.
+            where = j.get("locationsText") or ""
+            main = path.split("/")[2].replace("-", " ") if path.count("/") >= 3 else ""
+            if not (ISRAEL.search(where) or ISRAEL.search(main)):
+                continue
+            item = job(src, short_id(path), j.get("title"), where if ISRAEL.search(where) else main,
+                       workday_page_url(api, path), "", workday_posted(j.get("postedOn")))
+            item["api"] = api + path  # where fetch_details reads the description
+            out.append(item)
+        offset += WORKDAY_PAGE
+        if not postings or offset >= min(total, WORKDAY_MAX):
+            return out
+
+
+def workday_details(api_url):
+    j = get_json(api_url)
+    info = j.get("jobPostingInfo") or {}
+    company = re.sub(r"\s*\([^)]*\)$", "", (j.get("hiringOrganization") or {}).get("name") or "")
+    return details(job_desc=html_to_text(info.get("jobDescription", "")), title=info.get("title", ""), company=company,
+                   postedAt=iso_ms(info.get("startDate")))  # the list only says "30+ days ago"
+
+
+FEEDS = {**FETCHERS, "linkedin": fetch_linkedin, "site": fetch_site, "workday": fetch_workday}  # everything a refresh reads
 
 
 # Links to a company's whole job list on a job site, including the "embed" scripts companies put on their own
@@ -472,12 +557,15 @@ def board_name(ats, slug):
 
 def add_company_from_link(conn, url):
     """For "Add company": a link to the company's careers page or its page on a job site."""
-    found = find_board(url)
-    if not found:
+    found, workday = find_board(url), find_workday(url)
+    if not found and not workday:
         try:
-            found = find_board(fetch_html(url))
+            page = fetch_html(url)
         except Exception as e:
             raise ValueError(f"Couldn't open that page ({e}). Try the link to the company's jobs page.")
+        found, workday = find_board(page), find_workday(page)
+    if workday and not found:
+        return add_workday(conn, workday)
     if not found:
         return add_site(conn, url)
     ats, slug = found
@@ -491,6 +579,23 @@ def add_company_from_link(conn, url):
     return {"company": company, "site": ATS_NAMES[ats], "israelJobs": israel, "added": added}
 
 
+def add_workday(conn, api):
+    src = {"company": "", "ats": "workday", "slug": short_id(api), "url": api}
+    try:
+        listed = fetch_workday(src)
+    except Exception as e:
+        raise ValueError(f"Couldn't read the company's jobs on Workday ({e}).")
+    company = ""
+    if listed:
+        try:
+            company = workday_details(listed[0]["api"])["company"]
+        except Exception:
+            pass
+    company = company or api.split("/wday/cxs/")[1].split("/")[0].title()
+    added = add_company(conn, "workday", src["slug"], company, "manual", url=api)
+    return {"company": company, "site": "Workday", "israelJobs": len(listed), "added": added}
+
+
 def add_site(conn, url):
     """A company that lists jobs on its own careers page."""
     try:
@@ -500,15 +605,22 @@ def add_site(conn, url):
     if not listed:
         raise ValueError("Couldn't find any jobs on that page. If the company's jobs are on another site (like "
                          "Greenhouse or Comeet), paste that link, or the link to one of its job posts.")
+    if not any(j["location"] for j in listed):
+        raise ValueError("That page doesn't list its jobs in a way the app can read (they load inside the browser). "
+                         "Paste the link to one of the company's job posts instead: it usually shows which job site "
+                         "the company uses.")
     company = site_company(url)
     israel = sum(1 for j in listed if ISRAEL.search(j["location"]))
     added = add_company(conn, "site", short_id(url), company, "manual", url=url)
     return {"company": company, "site": "their own website", "israelJobs": israel, "added": added}
 
 
-def fetch_details(job_id):
-    """Description (and title/company when the feed has them) for a feed job id made by job()."""
+def fetch_details(job_id, data=None):
+    """Description (and title/company when the feed has them) for a feed job id made by job().
+    data: the job as stored, for feeds whose ids alone aren't enough (Workday)."""
     ats, slug, jid = job_id.split("_", 2)
+    if ats == "workday":
+        return workday_details(data["api"]) if data and data.get("api") else details()
     if ats == "linkedin":
         j = read_linkedin_job(jid)
         return details(job_desc=j["description"], title=j["title"], company=j["company"])
@@ -545,14 +657,28 @@ class JobBoard:
 
     def load_sources(self, conn=None):
         """The companies in job-sources.json, plus the ones found or added since (the companies table)."""
-        sources = json.loads(SOURCES_FILE.read_text())
         own = conn or self.connect()
         try:
-            sources += [dict(r) for r in own.execute("SELECT company, ats, slug, url, origin FROM companies ORDER BY added_at")]
+            rows = [dict(r) for r in own.execute("SELECT company, ats, slug, url, origin FROM companies ORDER BY added_at")]
         finally:
             if not conn:
                 own.close()
-        return sources
+        removed = {(r["ats"], r["slug"]) for r in rows if r["origin"] == "removed"}
+        builtin = [s for s in json.loads(SOURCES_FILE.read_text()) if (s["ats"], s["slug"]) not in removed]
+        return builtin + [r for r in rows if r["origin"] != "removed"]
+
+    def company_list(self, conn):
+        """Every company on the board, for the Companies list: where its jobs come from and how many are showing."""
+        counts = dict(conn.execute("SELECT source, COUNT(*) FROM jobs WHERE source != 'saved' GROUP BY source").fetchall())
+        names = {"site": "Own website", "workday": "Workday", **ATS_NAMES}
+        out = []
+        for s in self.load_sources(conn):
+            ats, slug = s["ats"], s["slug"]
+            page = (workday_page_url(s["url"]) if ats == "workday" else s.get("url") if ats == "site"
+                    else BOARD_PAGES.get(ats, "").format(slug) or None)
+            out.append({"company": s["company"], "ats": ats, "slug": slug, "site": names.get(ats, ats),
+                        "origin": s.get("origin") or "starter", "jobs": counts.get(f"{ats}_{slug}", 0), "url": page})
+        return sorted(out, key=lambda c: c["company"].lower())
 
     def discover(self, started):
         """Looks for the candidate companies that are new or weren't found for a while."""
@@ -643,7 +769,7 @@ class JobBoard:
 
             def describe(j):
                 try:
-                    j["_details"] = fetch_details(j["id"])
+                    j["_details"] = fetch_details(j["id"], j)
                 except Exception:
                     pass  # try again on the next refresh
                 finally:
@@ -657,6 +783,8 @@ class JobBoard:
                 for source, jobs in results.items():
                     for j in jobs:
                         d = j.pop("_details", None) or cached.get(j["id"])
+                        if d and d.get("postedAt"):
+                            j["postedAt"] = d["postedAt"]
                         j["years"] = required_years(d["jobDesc"]) if d else None
                         j["senior"] = bool(SENIOR_TITLE.search(j["title"]))
                         conn.execute(
@@ -712,13 +840,13 @@ class JobBoard:
             return dict(self.status, errors=list(self.status["errors"]))
 
     def job_details(self, conn, uid, job_id):
-        row = conn.execute(f"SELECT details FROM jobs WHERE id = ? AND {VISIBLE}", (job_id, uid)).fetchone()
+        row = conn.execute(f"SELECT details, data FROM jobs WHERE id = ? AND {VISIBLE}", (job_id, uid)).fetchone()
         if row is None:
             return None
         if row["details"]:
             d = json.loads(row["details"])
         else:
-            d = fetch_details(job_id)
+            d = fetch_details(job_id, json.loads(row["data"]))
             conn.execute("UPDATE jobs SET details = ? WHERE id = ?", (json.dumps(d), job_id))
         return {**d, "jobDesc": role_only(d.get("jobDesc", ""))}
 
@@ -882,6 +1010,16 @@ def lookup_link(conn, uid, url):
                 except Exception:
                     pass
                 break
+
+    # 2a. A Workday job link.
+    if not out["jobDesc"] and (api := find_workday(url)) and "/job/" in parsed.path:
+        try:
+            det = workday_details(api + parsed.path[parsed.path.index("/job/"):])
+            out.update({k: v for k, v in det.items() if v and not out.get(k)})
+            if det["company"]:
+                add_company(conn, "workday", short_id(api), det["company"], "link", url=api)
+        except Exception:
+            pass
 
     # 2b. A LinkedIn job page (public pages can be read without signing in).
     if not out["jobDesc"] and host.endswith("linkedin.com") and (m := LINKEDIN_JOB_ID.search(url)):

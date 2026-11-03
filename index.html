@@ -69,9 +69,9 @@
           <p class="sub" id="jobsSub">Open roles in Israel, straight from companies' career sites.</p>
         </div>
         <div class="top-actions">
-        <button class="btn ghost" id="jobsAddCompany" title="Add a company's open roles to the board">
+        <button class="btn ghost" id="jobsCompanies" title="See the companies on the board, and add more">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17V5.5L9 3v14M9 7h6.5a1.5 1.5 0 0 1 1.5 1.5V17M2 17h16M5.5 7.5h1M5.5 10.5h1M5.5 13.5h1M12 11h2M12 14h2"/></svg>
-          <span>Add company</span>
+          <span>Companies</span>
         </button>
         <button class="btn" id="jobsRefresh">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 8A6 6 0 0 0 4.7 6.2M4.5 12a6 6 0 0 0 10.8 1.8M4.5 3v3.5H8M15.5 17v-3.5H12"/></svg>
@@ -89,6 +89,7 @@
           <option value="30">Past 30 days</option>
           <option value="7">Past week</option>
           <option value="3">Past 3 days</option>
+          <option value="100000">Any time</option>
         </select>
         <select class="select" id="jobsYears" aria-label="Experience required">
           <option value="5">Up to 5 yrs experience</option>
@@ -237,6 +238,15 @@
             <span>Status</span>
             <div class="segmented" id="statusRadios"></div>
           </div>
+          <div class="field" id="rejectedWhenField" hidden>
+            <span>Rejected</span>
+            <div class="segmented two">
+              <label class="seg s-rejected"><input type="radio" name="rejectedWhen" value="before">Before an interview</label>
+              <label class="seg s-rejected"><input type="radio" name="rejectedWhen" value="after">After an interview</label>
+            </div>
+          </div>
+          <label class="field"><span>Comments</span>
+            <textarea name="notes" rows="3" dir="auto" placeholder="Anything to remember: who you talked to, next steps, how it went…"></textarea></label>
         </fieldset>
 
         <fieldset class="group">
@@ -285,6 +295,31 @@
         <button type="submit" class="btn primary">Create &amp; open editor</button>
       </footer>
     </form>
+  </dialog>
+
+  <!-- The companies the board reads, and adding more -->
+  <dialog id="companiesDialog" class="modal">
+    <header class="modal-head">
+      <h2 id="companiesTitle">Companies on the board</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+      </button>
+    </header>
+    <div class="modal-body companies-body">
+      <form class="add-link" id="addCompanyForm">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17V5.5L9 3v14M9 7h6.5a1.5 1.5 0 0 1 1.5 1.5V17M2 17h16M5.5 7.5h1M5.5 10.5h1M5.5 13.5h1M12 11h2M12 14h2"/></svg>
+        <input type="url" id="addCompanyInput" required autocomplete="off" placeholder="Paste a company's careers page or one of its job posts">
+        <button class="btn primary sm" type="submit">Add company</button>
+      </form>
+      <p class="hint">The board reads each company's jobs from its job site: Greenhouse, Lever, Ashby, SmartRecruiters,
+        Workday, or the company's own careers page. Every refresh it also checks a list of about 430 more companies
+        and adds the ones hiring in Israel. If a careers page doesn't work, paste the link to one of its job posts.</p>
+      <label class="search">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.5 13.5 3 3"/></svg>
+        <input id="companiesSearch" type="search" placeholder="Search companies…" autocomplete="off">
+      </label>
+      <div class="company-list" id="companiesList"></div>
+    </div>
   </dialog>
 
   <!-- Add a job from a link (LinkedIn job or post, company site, anything) -->

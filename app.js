@@ -21,6 +21,8 @@ const App = (() => {
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
   const slug = (s) => s.toLowerCase();
+  // Rejected has two kinds: before an interview (the default) and after one.
+  const statusLabel = (a) => (a.status === 'Rejected' && a.rejectedAfterInterview ? 'Rejected after interview' : a.status);
 
   function isoDaysAgo(n) {
     const d = new Date();
@@ -81,6 +83,7 @@ const App = (() => {
     state.apps = s.apps;
     state.cvs = new Map(s.cvs.map((c) => [c.id, c]));
     state.resumes = s.resumes;
+    state.user = s.user;
     showAccount(s.user);
     render();
     Resumes.renderList();
@@ -120,7 +123,7 @@ const App = (() => {
     const q = state.query.trim().toLowerCase();
     return state.apps
       .filter((a) => state.filter === 'All' || a.status === state.filter)
-      .filter((a) => !q || [a.company, a.title, a.method, a.source].some((v) => (v || '').toLowerCase().includes(q)))
+      .filter((a) => !q || [a.company, a.title, a.method, a.source, a.notes].some((v) => (v || '').toLowerCase().includes(q)))
       .sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.createdAt - a.createdAt);
   }
 
@@ -156,9 +159,10 @@ const App = (() => {
         <span class="card-main">
           <span class="card-head">
             <strong dir="auto">${esc(a.company)}</strong>
-            <span class="status s-${slug(a.status)}">${a.status}</span>
+            <span class="status s-${slug(a.status)}">${statusLabel(a)}</span>
           </span>
           <span class="card-role" dir="auto">${esc(a.title)}</span>
+          ${a.notes ? `<span class="card-notes" dir="auto">${esc(a.notes)}</span>` : ''}
           ${meta.length ? `<span class="card-meta">${meta.join('')}</span>` : ''}
         </span>
         <span class="card-date"><span>${fmtDate(a.date)}</span><small>${ago(a.date)}</small></span>
@@ -184,9 +188,17 @@ const App = (() => {
         <button class="icon-btn" data-close aria-label="Close">${icon.close}</button>
       </header>
 
+      <label class="field d-notes"><span>Comments</span>
+        <textarea data-notes rows="2" dir="auto" placeholder="Anything to remember: who you talked to, next steps, how it went…">${esc(a.notes || '')}</textarea></label>
+
       <div class="segmented d-status" role="radiogroup" aria-label="Status">
         ${STATUSES.map((s) => `<button class="seg s-${slug(s)} ${a.status === s ? 'on' : ''}" data-status="${s}" role="radio" aria-checked="${a.status === s}">${s}</button>`).join('')}
       </div>
+      ${a.status === 'Rejected' ? `
+      <div class="d-reject" role="radiogroup" aria-label="When">
+        <button class="chip ${a.rejectedAfterInterview ? '' : 'active'}" data-after="0" role="radio" aria-checked="${!a.rejectedAfterInterview}">Before an interview</button>
+        <button class="chip ${a.rejectedAfterInterview ? 'active' : ''}" data-after="1" role="radio" aria-checked="${!!a.rejectedAfterInterview}">After an interview</button>
+      </div>` : ''}
 
       <section class="d-facts">
         <div><span>Submitted</span><b>${fmtDate(a.date)}</b><small>${ago(a.date)}</small></div>
@@ -301,12 +313,19 @@ const App = (() => {
     lastLookup = id ? f.link.value.trim() : '';
     setLinkHint('');
     els.statusRadios.querySelector(`input[value="${a?.status ?? 'Applied'}"]`).checked = true;
+    els.form.querySelector(`input[name="rejectedWhen"][value="${a?.rejectedAfterInterview ? 'after' : 'before'}"]`).checked = true;
+    showRejectedWhen();
+    f.notes.value = a?.notes ?? '';
     renderCvChoices(a?.cvId);
     if (!id && prefill?.cvChoice) els.cvExisting.value = prefill.cvChoice;
     setPendingFile(null);
     els.formDialog.showModal();
     if (!id) f.company.focus();
     if (!id && prefill?.link && !prefill.companyDesc) lookupLink();
+  }
+
+  function showRejectedWhen() {
+    $('#rejectedWhenField').hidden = els.form.elements.status.value !== 'Rejected';
   }
 
   // Paste a job link and the company description (and anything else still empty) fills in.
@@ -380,6 +399,8 @@ const App = (() => {
         source: f.get('source').trim(),
         link: f.get('link').trim(),
         status: f.get('status') || 'Applied',
+        rejectedAfterInterview: f.get('status') === 'Rejected' && f.get('rejectedWhen') === 'after',
+        notes: f.get('notes').trim(),
         cvId,
         updatedAt: Date.now(),
       });
@@ -400,10 +421,24 @@ const App = (() => {
   async function setStatus(id, status) {
     const a = appById(id);
     if (!a || a.status === status) return;
+    // Rejected straight from Interviewing was after an interview; it can be changed below the status.
+    const next = { ...a, status, rejectedAfterInterview: status === 'Rejected' && a.status === 'Interviewing', updatedAt: Date.now() };
     try {
-      await API.putApp({ ...a, status, updatedAt: Date.now() });
+      await API.putApp(next);
       await refresh();
-      toast(`Moved to ${status}`);
+      toast(`Moved to ${statusLabel(next)}`);
+    } catch (err) {
+      toast(`Couldn't save: ${err.message}`, 'error');
+    }
+  }
+
+  async function updateApp(id, changes, message) {
+    const a = appById(id);
+    if (!a) return;
+    try {
+      await API.putApp({ ...a, ...changes, updatedAt: Date.now() });
+      await refresh();
+      toast(message);
     } catch (err) {
       toast(`Couldn't save: ${err.message}`, 'error');
     }
@@ -481,6 +516,12 @@ const App = (() => {
       const id = state.openId;
       const status = e.target.closest('[data-status]');
       if (status) return setStatus(id, status.dataset.status);
+      const after = e.target.closest('[data-after]');
+      if (after) {
+        const yes = after.dataset.after === '1';
+        if (yes === !!appById(id)?.rejectedAfterInterview) return;
+        return updateApp(id, { rejectedAfterInterview: yes }, yes ? 'Marked as rejected after an interview' : 'Marked as rejected before an interview');
+      }
       const btn = e.target.closest('[data-action]');
       const action = btn?.dataset.action;
       if (action === 'edit') return openForm(id);
@@ -497,6 +538,14 @@ const App = (() => {
         }, 3000);
       }
     });
+
+    // Comments save when you click away from the box.
+    els.detail.addEventListener('change', (e) => {
+      if (!e.target.matches('[data-notes]')) return;
+      const notes = e.target.value.trim();
+      if (notes !== (appById(state.openId)?.notes || '')) updateApp(state.openId, { notes }, 'Comment saved');
+    });
+    els.statusRadios.addEventListener('change', showRejectedWhen);
 
     // CV upload: browse, drag & drop, remove, or reuse.
     els.cvFile.addEventListener('change', () => setPendingFile(els.cvFile.files[0] || null));
